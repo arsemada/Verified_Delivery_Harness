@@ -113,6 +113,8 @@ class AsyncMCPClient:
 
     async def _http(self) -> httpx.AsyncClient:
         if self._client is None:
+            # connect stays short. read/write/pool use self.timeout so a long-poll
+            # can outlast endpoint_inbox_next (at most 25s) without ReadTimeout.
             self._client = httpx.AsyncClient(
                 timeout=httpx.Timeout(self.timeout, connect=15.0),
                 follow_redirects=True,
