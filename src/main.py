@@ -19,6 +19,11 @@ from src.mcp_client import AsyncMCPClient, MCPError
 logger = logging.getLogger(__name__)
 _inbox_slots = asyncio.Semaphore(10)
 _inbox_tasks: set[asyncio.Task] = set()
+# Server holds endpoint_inbox_next for wait_s (max 25) and then returns item=null.
+# The HTTP read timeout has to be longer than that hold, or httpx raises ReadTimeout
+# and the session reset can drop an order that arrives during the new handshake.
+_INBOX_WAIT_S = 20
+_INBOX_READ_TIMEOUT_S = 120.0
 
 
 def _item_from(result: Any) -> dict[str, Any] | None:
@@ -178,15 +183,17 @@ async def run() -> None:
     url = require_env("SIMHOURS_RELAY_URL")
     key = require_env("SIMHOURS_RELAY_KEY")
     get_db()
-    # One read past the 20s long-poll. Timeouts are handled here, not by internal retries.
-    client = AsyncMCPClient(url, key, timeout=35.0, retry_transient=False)
+    # Read timeout is 120s. The inbox wait is 20s, so an idle poll returns
+    # before httpx gives up and the session stays up.
+    client = AsyncMCPClient(url, key, timeout=_INBOX_READ_TIMEOUT_S, retry_transient=False)
     logger.info("verified delivery harness polling the relay")
     try:
         while True:
             try:
-                result = await client.call_tool("endpoint_inbox_next", {"wait_s": 20})
+                result = await client.call_tool("endpoint_inbox_next", {"wait_s": _INBOX_WAIT_S})
                 item = _item_from(result)
                 if not item:
+                    logger.info("inbox poll returned no item")
                     continue
                 task = asyncio.create_task(_run_item(client, item))
                 _inbox_tasks.add(task)
