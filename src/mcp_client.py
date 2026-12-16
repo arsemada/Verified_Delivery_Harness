@@ -1,0 +1,255 @@
+"""Streamable HTTP MCP client for the Sim Hours relay and world servers."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from typing import Any
+
+import httpx
+
+logger = logging.getLogger(__name__)
+
+PROTOCOL_VERSION = "2024-11-05"
+BACKOFF_SECONDS = (0.5, 1.0, 2.0, 4.0)
+RETRY_STATUSES = {502, 503, 504}
+
+
+class MCPError(RuntimeError):
+    def __init__(self, message: str, code: Any = None):
+        super().__init__(message)
+        self.code = code
+
+
+def _parse_sse(body: str) -> dict[str, Any] | None:
+    """Return the last JSON-RPC object carried in an SSE body."""
+    messages: list[dict[str, Any]] = []
+    data_lines: list[str] = []
+
+    def flush() -> None:
+        if not data_lines:
+            return
+        raw = "\n".join(data_lines).strip()
+        data_lines.clear()
+        if not raw or raw == "[DONE]":
+            return
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            logger.debug("skipping non-JSON SSE data")
+            return
+        if isinstance(parsed, dict):
+            messages.append(parsed)
+
+    for line in body.splitlines():
+        if line == "":
+            flush()
+            continue
+        if line.startswith(":"):
+            continue
+        if line.startswith("data:"):
+            data_lines.append(line[5:].lstrip())
+    flush()
+    if not messages:
+        return None
+    for message in reversed(messages):
+        if "result" in message or "error" in message:
+            return message
+    return messages[-1]
+
+
+def unwrap_tool_result(result: Any) -> Any:
+    """If content is a text part, parse it as JSON when it is valid JSON."""
+    if not isinstance(result, dict):
+        return result
+    content = result.get("content")
+    if isinstance(content, list):
+        texts: list[str] = []
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "text":
+                texts.append(str(part.get("text", "")))
+        if texts:
+            joined = "\n".join(texts).strip()
+            if joined:
+                try:
+                    return json.loads(joined)
+                except json.JSONDecodeError:
+                    return joined
+    structured = result.get("structuredContent")
+    if structured is not None:
+        return structured
+    return result
+
+
+class AsyncMCPClient:
+    def __init__(
+        self,
+        url: str,
+        bearer_token: str | None = None,
+        timeout: float = 90.0,
+        retry_transient: bool = True,
+    ):
+        self.url = url
+        self.bearer_token = bearer_token or None
+        self.timeout = timeout
+        self.retry_transient = retry_transient
+        self.session_id: str | None = None
+        self._client: httpx.AsyncClient | None = None
+        self._initialized = False
+        self._init_lock = asyncio.Lock()
+        self._next_id = 1
+
+    def _headers(self) -> dict[str, str]:
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        if self.bearer_token:
+            headers["Authorization"] = f"Bearer {self.bearer_token}"
+        if self.session_id:
+            headers["Mcp-Session-Id"] = self.session_id
+        return headers
+
+    async def _http(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                timeout=httpx.Timeout(self.timeout, connect=15.0),
+                follow_redirects=True,
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
+
+    async def reset_session(self) -> None:
+        """Drop the MCP session and the HTTP connection so the next call handshakes again."""
+        self.session_id = None
+        self._initialized = False
+        await self.aclose()
+
+    async def _post_once(self, payload: dict[str, Any]) -> httpx.Response:
+        client = await self._http()
+        return await client.post(self.url, headers=self._headers(), json=payload)
+
+    async def _post(self, payload: dict[str, Any]) -> httpx.Response:
+        last_error: Exception | None = None
+        attempts = len(BACKOFF_SECONDS) + 1
+        for attempt in range(attempts):
+            try:
+                response = await self._post_once(payload)
+            except (httpx.TimeoutException, httpx.ConnectError) as exc:
+                if not self.retry_transient:
+                    raise
+                last_error = exc
+                if attempt >= len(BACKOFF_SECONDS):
+                    raise
+                delay = BACKOFF_SECONDS[attempt]
+                logger.warning("MCP timeout, retrying in %.1fs (%s)", delay, exc)
+                await asyncio.sleep(delay)
+                continue
+            if response.status_code in RETRY_STATUSES and attempt < len(BACKOFF_SECONDS):
+                delay = BACKOFF_SECONDS[attempt]
+                logger.warning(
+                    "MCP HTTP %s, retrying in %.1fs", response.status_code, delay
+                )
+                await asyncio.sleep(delay)
+                continue
+            if response.status_code >= 400:
+                detail = response.text[:500]
+                raise MCPError(f"MCP HTTP {response.status_code}: {detail}", response.status_code)
+            return response
+        if last_error:
+            raise last_error
+        raise MCPError("MCP request failed")
+
+    def _decode(self, response: httpx.Response) -> dict[str, Any] | None:
+        session = response.headers.get("mcp-session-id")
+        if session:
+            self.session_id = session
+        content_type = (response.headers.get("content-type") or "").lower()
+        body = response.text
+        if not body.strip():
+            return None
+        if "text/event-stream" in content_type:
+            return _parse_sse(body)
+        try:
+            parsed = json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise MCPError(f"MCP response was not JSON: {body[:300]}") from exc
+        if isinstance(parsed, dict):
+            return parsed
+        raise MCPError("MCP response JSON was not an object")
+
+    async def _rpc(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        message: dict[str, Any] = {
+            "jsonrpc": "2.0",
+            "id": self._next_id,
+            "method": method,
+        }
+        self._next_id += 1
+        if params is not None:
+            message["params"] = params
+        response = await self._post(message)
+        decoded = self._decode(response)
+        if not decoded:
+            raise MCPError(f"{method} returned an empty body")
+        if decoded.get("error"):
+            error = decoded["error"]
+            if isinstance(error, dict):
+                raise MCPError(str(error.get("message") or error), error.get("code"))
+            raise MCPError(str(error))
+        return decoded.get("result")
+
+    async def _notify(self, method: str) -> None:
+        response = await self._post({"jsonrpc": "2.0", "method": method})
+        self._decode(response)
+
+    async def ensure_initialized(self) -> None:
+        if self._initialized:
+            return
+        async with self._init_lock:
+            if self._initialized:
+                return
+            result = await self._rpc(
+                "initialize",
+                {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {
+                        "name": "verified-delivery-harness",
+                        "version": "1.0.0",
+                    },
+                },
+            )
+            logger.info(
+                "MCP initialized server=%s session=%s",
+                (result or {}).get("serverInfo", {}).get("name") if isinstance(result, dict) else None,
+                bool(self.session_id),
+            )
+            await self._notify("notifications/initialized")
+            self._initialized = True
+
+    async def list_tools(self) -> list[dict[str, Any]]:
+        await self.ensure_initialized()
+        result = await self._rpc("tools/list", {})
+        data = unwrap_tool_result(result)
+        if isinstance(data, dict):
+            tools = data.get("tools", [])
+            return [tool for tool in tools if isinstance(tool, dict)]
+        if isinstance(data, list):
+            return [tool for tool in data if isinstance(tool, dict)]
+        return []
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        await self.ensure_initialized()
+        result = await self._rpc(
+            "tools/call",
+            {"name": name, "arguments": arguments or {}},
+        )
+        if isinstance(result, dict) and result.get("isError"):
+            text = unwrap_tool_result(result)
+            raise MCPError(f"Tool {name} failed: {text}")
+        return unwrap_tool_result(result)
