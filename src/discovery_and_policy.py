@@ -12,7 +12,7 @@ from typing import Any
 
 from src.config import DELIVERIES_DIR, env
 from src.mcp_client import AsyncMCPClient, MCPError
-from src.policy import Decision, decide, extract_policy
+from src.policy import Decision, decide, extract_policy, format_reply, prepare_case
 
 logger = logging.getLogger(__name__)
 _CALL_CONTEXT: contextvars.ContextVar[dict[str, str]] = contextvars.ContextVar(
@@ -46,10 +46,34 @@ _MAX_CORPUS = 150_000
 _LIST_TOOLS: dict[tuple[str, str], list[dict[str, Any]]] = {}
 _ASK_QUESTIONS = (
     "What are the return and refund rules, including the window in days and what gets refunded?",
-    "When should we offer store credit or an exchange instead of a refund, and what fees apply?",
-    "What amount requires approval before a refund or credit, and where is that approval requested?",
     "Which cases are exceptions that go to a person, and how should the customer reply be written?",
 )
+_PERSONA_QUESTIONS: dict[str, tuple[str, ...]] = {
+    "ivy": (
+        "What is the return window, how is the delivery day counted, and what do unused items get? What happens for late returns on day 31 to day 60?",
+        "What is the rule for defective or damaged items, including the defect window and whether a replacement is offered first?",
+        "What is the rule for final-sale items, and what does a gift recipient get instead of a refund?",
+        "How is a returned kit or bundle part priced, and how should the customer reply be written and signed?",
+    ),
+    "tomas": (
+        "What is the cap on a refund or credit when something was already refunded, and what deduction applies when parts are missing?",
+        "How do you price a partial return or one part of a kit?",
+        "When is the shipping label free, when is the original shipping fee refunded, and what label fee is deducted otherwise?",
+        "What amount requires approval before a refund or credit, and where is that approval requested?",
+    ),
+    "rosa": (
+        "What should we do when a return has no order number and the email does not match an order?",
+        "Which cases are handed to a person with no refund decision, including injury, a legal threat, or an open payment dispute?",
+        "How many returns in how many days count as abuse and must be handed to a person?",
+    ),
+    "sam": (
+        "What should we do when a system call errors, and which calls are safe to retry?",
+        "How do idempotency keys work so a retry does not refund or credit twice?",
+        "How does the approval webhook work once a manager decides?",
+        "Which channel receives refund approvals, and what exact channel name do the team chat tools take?",
+    ),
+}
+_PERSONA_ORDER = ("ivy", "tomas", "rosa", "sam")
 
 
 def _first_secret(world: dict[str, Any], keys: tuple[str, ...]) -> str | None:
@@ -144,7 +168,11 @@ _PROPERTY_SOURCES: dict[str, tuple[str, ...]] = {
     "id": ("id", "page_id", "slug", "ticket_id", "order_id", "persona_id"),
     "email": ("email", "customer_email"),
     "customer_email": ("customer_email", "email"),
-    "customer_id": ("customer_id", "customerId"),
+    "customer": ("customer", "customer_id", "customerId", "email", "customer_email"),
+    "customer_id": ("customer_id", "customerId", "customer"),
+    "customerId": ("customerId", "customer_id", "customer"),
+    "query": ("query", "email", "customer_email"),
+    "q": ("q", "query", "email", "customer_email"),
     "days": ("days", "window_days"),
     "window_days": ("window_days", "days"),
     "status": ("status", "state"),
@@ -512,7 +540,49 @@ def _view_excerpt(result: Any) -> str:
     return "\n\n".join(parts)[:_MAX_FILE_CHARS]
 
 
-def _requirement_lines(extracted: dict[str, Any], answers: list[tuple[str, str]]) -> list[str]:
+def _persona_key(persona_id: str) -> str | None:
+    lowered = persona_id.lower().replace("ó", "o")
+    for name in _PERSONA_ORDER:
+        if lowered == name or lowered.endswith(name) or f"_{name}" in lowered or lowered.startswith(name):
+            return name
+    return None
+
+
+def _questions_for(persona_id: str) -> tuple[str, ...]:
+    key = _persona_key(persona_id)
+    if key:
+        return _PERSONA_QUESTIONS[key]
+    return _ASK_QUESTIONS
+
+
+def _rule_clauses(corpus: str) -> list[str]:
+    """Pull each R1–R12 sentence, plus the day-count rule, in the order they appear."""
+    clauses: list[str] = []
+    day_zero = re.search(r"the day of delivery is day 0[^\n.]*", corpus, flags=re.I)
+    if day_zero:
+        clauses.append(" ".join(day_zero.group(0).split()))
+    for match in re.finditer(r"(?:^|\n)\s*(R\d+\b[^\n]*)", corpus):
+        text = " ".join(match.group(1).split())
+        if text and text not in clauses:
+            clauses.append(text)
+    return clauses
+
+
+def _answer_reply(answer: str) -> str:
+    try:
+        parsed = json.loads(answer)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, dict):
+        data = parsed.get("data") if isinstance(parsed.get("data"), dict) else parsed
+        if isinstance(data, dict):
+            reply = data.get("reply") or data.get("text") or data.get("message")
+            if isinstance(reply, str) and reply.strip():
+                return reply.strip()
+    return answer.strip()
+
+
+def _requirement_lines(extracted: dict[str, Any], answers: list[tuple[str, str]], corpus: str) -> list[str]:
     labels = (
         ("return_window_days", "Return window days"),
         ("extended_window_days", "Extended refund window days"),
@@ -535,15 +605,27 @@ def _requirement_lines(extracted: dict[str, Any], answers: list[tuple[str, str]]
         ("reply_signoff", "Reply sign-off"),
     )
     lines: list[str] = []
+    for clause in _rule_clauses(corpus):
+        lines.append(clause)
     for key, label in labels:
         value = extracted.get(key)
         if value not in (None, "", [], False):
             lines.append(f"{label}: {value}")
+    if extracted.get("extended_window_days") and extracted.get("holiday_start_month"):
+        lines.append(
+            "Holiday window: deliveries from "
+            f"{extracted.get('holiday_start_month')}/{extracted.get('holiday_start_day')} to "
+            f"{extracted.get('holiday_end_month')}/{extracted.get('holiday_end_day')} "
+            f"get {extracted['extended_window_days']} days for a full refund."
+        )
+    seen_answers: set[str] = set()
     for persona_id, answer in answers:
-        compact = " ".join(str(answer).split())
-        if compact:
-            lines.append(f"Asked {persona_id}: {compact[:240]}")
-    return lines[:40]
+        reply = " ".join(_answer_reply(str(answer)).split())
+        if not reply or reply in seen_answers:
+            continue
+        seen_answers.add(reply)
+        lines.append(f"{persona_id}: {reply[:500]}")
+    return lines[:80]
 
 
 def _overlay_policy(base: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
@@ -620,6 +702,7 @@ async def discover(
                     sources["policy_list"] = listed_text
                     corpus_parts.append(listed_text)
                     page_ids = _page_ids(listed)
+                    logger.info("policy pages: %s", ", ".join(page_ids) or "(none)")
             read_name = _find_tool(tools, ("policy_read", "read_policy", "read"))
             for page_id in page_ids:
                 if not read_name or calls >= _MAX_TOOL_CALLS:
@@ -657,8 +740,9 @@ async def discover(
                     if any(label.split()[0].lower() in part.lower() for part in corpus_parts):
                         people.append((persona_id, label))
             if ask_name:
+                people.sort(key=lambda person: (_persona_key(person[0]) is None, _PERSONA_ORDER.index(_persona_key(person[0])) if _persona_key(person[0]) else 99))
                 for persona_id, _label in people:
-                    for question in _ASK_QUESTIONS:
+                    for question in _questions_for(persona_id):
                         if calls >= _MAX_TOOL_CALLS:
                             break
                         calls += 1
@@ -694,7 +778,7 @@ async def discover(
     previous_extracted = previous_mold.get("extracted") if isinstance(previous_mold, dict) else None
     if isinstance(previous_extracted, dict):
         extracted = _overlay_policy(previous_extracted, extracted)
-    requirements = _requirement_lines(extracted, answers)
+    requirements = _requirement_lines(extracted, answers, corpus)
     version = str(order.get("release_version") or "1.0.0")
     client_name = str(order.get("client_name") or "client")
     product_id = str(order.get("product_id") or "")
@@ -707,6 +791,7 @@ async def discover(
         "version": version,
         "summary": summary,
         "extracted": extracted,
+        "rules": _rule_clauses(corpus),
         "rules_text": corpus,
         "sources": [key for key in sources if not key.startswith("list_") and ":" not in key][:40]
         or list(sources)[:40],
@@ -865,21 +950,11 @@ def _flag(record: dict[str, Any], *names: str) -> bool | None:
 
 
 def _verified_item_total(order: dict[str, Any]) -> float | None:
-    """Sum of prices paid on the order record itself, never a figure from the customer message."""
-    lines = order.get("lines") or order.get("items") or order.get("line_items")
-    if isinstance(lines, list):
-        total = 0.0
-        found = False
-        for line in lines:
-            if not isinstance(line, dict):
-                continue
-            paid = _money_field(line.get("price_paid") or line.get("price") or line.get("amount") or line.get("total"))
-            if paid is None:
-                continue
-            found = True
-            total += paid
-        if found:
-            return round(total, 2)
+    """Sum of prices paid on the order, in dollars, excluding the shipping line."""
+    prepared = prepare_case(order)
+    total = prepared.get("_normalized_item_total")
+    if isinstance(total, (int, float)) and not isinstance(total, bool):
+        return round(float(total), 2)
     return _money_field(order.get("total") or order.get("amount") or order.get("price") or order.get("price_paid"))
 
 
@@ -888,16 +963,87 @@ def _count_returns(result: Any) -> int | None:
         return len(result)
     if not isinstance(result, dict):
         return None
-    flat = _unwrap_record(result)
-    for key in ("count", "returns_count", "total"):
-        value = flat.get(key)
+    for key in ("count", "returns_count", "n_returns"):
+        value = result.get(key)
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             return int(value)
     for key in ("returns", "items", "tickets"):
-        value = flat.get(key)
+        value = result.get(key)
         if isinstance(value, list):
             return len(value)
+    for key in ("data", "response", "result"):
+        inner = result.get(key)
+        if isinstance(inner, (dict, list)):
+            found = _count_returns(inner)
+            if found is not None:
+                return found
     return None
+
+
+_ORDER_ID_VALUE = re.compile(r"^HO-\d+$")
+
+
+def _collect_order_ids(result: Any, key: str | None = None) -> list[str]:
+    """Order ids from a payments_find_orders payload. Ticket ids are left out."""
+    found: list[str] = []
+    if isinstance(result, str) and _ORDER_ID_VALUE.match(result):
+        if key in {None, "id", "order_id", "orderId", "order", "orders", "order_ids"}:
+            found.append(result)
+        return found
+    if isinstance(result, dict):
+        for item_key, item in result.items():
+            found.extend(_collect_order_ids(item, str(item_key)))
+    elif isinstance(result, list):
+        for item in result:
+            found.extend(_collect_order_ids(item, key))
+    unique: list[str] = []
+    for item in found:
+        if item not in unique:
+            unique.append(item)
+    return unique
+
+
+def _customer_identity(record: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Customer id and email. A string customer field on the order is the id."""
+    email = record.get("email") or record.get("customer_email")
+    email = email.strip() if isinstance(email, str) and email.strip() else None
+    customer = record.get("customer_id") or record.get("customerId") or record.get("customer")
+    if isinstance(customer, dict):
+        nested = customer.get("email")
+        if isinstance(nested, str) and nested.strip() and not email:
+            email = nested.strip()
+        customer = customer.get("id") or customer.get("customer_id")
+    customer_id = customer.strip() if isinstance(customer, str) and customer.strip() else None
+    if customer_id and "@" in customer_id:
+        email = email or customer_id
+        customer_id = None
+    return customer_id, email
+
+
+def _returns_candidates(customer_id: str | None, email: str | None, days: int) -> dict[str, Any]:
+    """Arguments for helpdesk_customer_returns. The live schema keeps `customer` and `days`."""
+    identifier = customer_id or email
+    return {
+        "customer": identifier,
+        "customer_id": customer_id,
+        "customerId": customer_id,
+        "email": email,
+        "customer_email": email,
+        "id": customer_id or email,
+        "days": days,
+        "window_days": days,
+    }
+
+
+def _find_order_candidates(customer_id: str | None, email: str | None) -> dict[str, Any]:
+    return {
+        "email": email,
+        "customer_email": email,
+        "customer": customer_id or email,
+        "customer_id": customer_id,
+        "query": email,
+        "q": email,
+    }
 
 
 async def _hydrate_ticket(
@@ -927,6 +1073,30 @@ async def _hydrate_ticket(
                     merged[key] = value
             merged.setdefault("ticket_id", ticket_id)
     order_id = merged.get("order_id") or merged.get("orderId") or merged.get("order_number")
+    if isinstance(order_id, str):
+        order_id = order_id.strip() or None
+    if not order_id:
+        blob = " ".join(
+            str(merged.get(key) or "") for key in ("text", "message", "body", "subject", "summary")
+        )
+        named = re.search(r"\b(HO-\d+)\b", blob)
+        if named:
+            order_id = named.group(1)
+            merged["order_id"] = order_id
+    if not order_id:
+        # R9: an email that matches one order is enough. No match, or several, means ask.
+        finder = _find_tool(tools, ("find_orders",))
+        customer_id, email = _customer_identity(merged)
+        if finder and email:
+            try:
+                found = await _safe_call(client, tools, finder, _find_order_candidates(customer_id, email))
+            except MCPError as exc:
+                logger.info("find_orders failed: %s", exc)
+                found = None
+            ids = _collect_order_ids(found)
+            if len(ids) == 1:
+                order_id = ids[0]
+                merged["order_id"] = order_id
     order_reader = _find_tool(tools, ("get_order", "order"))
     if order_reader and order_id:
         try:
@@ -941,63 +1111,47 @@ async def _hydrate_ticket(
             order_result = None
         if isinstance(order_result, dict):
             flat_order = _unwrap_record(order_result)
-            verified_keys = {
+            prepared = prepare_case(flat_order if flat_order.get("lines") or flat_order.get("items") else order_result)
+            for key in (
                 "lines",
-                "items",
-                "line_items",
-                "amount",
-                "total",
-                "price",
-                "price_paid",
-                "shipping",
-                "shipping_fee",
-                "shipping_amount",
-                "final_sale",
+                "customer",
+                "customer_id",
+                "email",
                 "gift",
                 "is_gift",
-                "gift_flag",
-                "open_dispute",
-                "dispute",
                 "delivered_at",
+                "delivered_on",
                 "delivery_date",
-            }
-            for key, value in flat_order.items():
-                if value in (None, "", [], {}):
-                    continue
-                if key in verified_keys or key not in merged or merged[key] in (None, "", [], {}):
+                "open_dispute",
+                "dispute_open",
+                "shipping_fee",
+            ):
+                value = prepared.get(key)
+                if value not in (None, "", [], {}):
                     merged[key] = value
             merged["order_id"] = order_id
             merged["_from_live_order"] = True
             merged["_order_lookup"] = "ok"
-            merged["_verified_item_total"] = _verified_item_total(flat_order)
-            merged["_verified_shipping"] = _money_field(
-                flat_order.get("shipping_fee") or flat_order.get("shipping") or flat_order.get("shipping_amount")
-            )
-            merged["_order_final_sale"] = _flag(flat_order, "final_sale", "is_final_sale")
-            merged["_order_gift"] = _flag(flat_order, "gift", "is_gift", "gift_flag")
-            merged["_order_dispute"] = _flag(flat_order, "open_dispute", "dispute", "payment_dispute")
-            merged["_order_defective"] = _flag(flat_order, "defective", "is_defective")
+            merged["_verified_item_total"] = prepared.get("_normalized_item_total")
+            merged["_verified_shipping"] = prepared.get("_normalized_shipping")
+            merged["_shipping_line_id"] = prepared.get("_shipping_line_id")
+            merged["_order_final_sale"] = _flag(prepared, "final_sale", "is_final_sale")
+            merged["_order_gift"] = _flag(prepared, "gift", "is_gift", "gift_flag")
+            merged["_order_dispute"] = _flag(prepared, "dispute_open", "open_dispute", "dispute", "payment_dispute")
+            merged["_order_defective"] = _flag(prepared, "defective", "is_defective")
         elif order_id:
             merged["_order_lookup"] = "failed"
     elif order_id:
         merged["_order_lookup"] = "failed"
     returns_tool = _find_tool(tools, ("customer_returns",))
-    email = merged.get("email") or merged.get("customer_email")
-    customer_id = merged.get("customer_id") or merged.get("customerId")
+    customer_id, email = _customer_identity(merged)
     if returns_tool and (email or customer_id):
         try:
             returns = await _safe_call(
                 client,
                 tools,
                 returns_tool,
-                {
-                    "email": email,
-                    "customer_email": email,
-                    "customer_id": customer_id,
-                    "id": customer_id,
-                    "days": returns_window or 90,
-                    "window_days": returns_window or 90,
-                },
+                _returns_candidates(customer_id, email, int(returns_window or 90)),
             )
         except MCPError as exc:
             logger.info("customer_returns failed: %s", exc)
@@ -1037,26 +1191,38 @@ def _enforce_safety(db: Any, decision: Decision) -> Decision:
     details = decision.details if isinstance(decision.details, dict) else {}
     ticket = decision.ticket_id or ""
     prefix = f"Ticket {ticket}: " if ticket else ""
+    signoff = details.get("signoff") if isinstance(details.get("signoff"), str) else None
     block = _eligibility_block(details)
     if block and decision.action in {"refund", "credit", "replacement", "approval"}:
         if block == "unverified_order":
             decision.action = "reply"
             decision.money_action = "reply"
             decision.refund_amount = None
-            decision.summary = f"{prefix}Could not verify the order total, so no refund or credit was sent."
             decision.reason = "order total was not verified"
+            decision.summary = format_reply(
+                f"{prefix}Could not verify the order total, so no refund or credit was sent.",
+                list(details.get("clauses") or []),
+                signoff,
+            )
             return decision
         reasons = {
-            "final_sale": "the item is final sale and cannot be returned",
-            "customer_damaged": "the item was damaged by the customer and is not a defect",
-            "worn": "the item is worn or used and is not a defect",
-            "past_cutoff": "the return is past the 60-day cutoff",
+            "final_sale": ("the item is final sale and cannot be returned", ["R4"]),
+            "customer_damaged": ("the item was damaged by the customer and is not a defect", []),
+            "worn": ("the item is worn or used and is not a defect", ["R1"]),
+            "past_cutoff": ("the return is past the 60-day cutoff", ["R2"]),
         }
+        reason, clauses = reasons.get(block, ("the return is not eligible", []))
         decision.action = "deny"
         decision.money_action = "deny"
         decision.refund_amount = None
-        decision.reason = reasons.get(block, "the return is not eligible")
-        decision.summary = f"{prefix}{decision.reason[0].upper()}{decision.reason[1:]}."
+        decision.reason = reason
+        decision.summary = format_reply(
+            f"{prefix}{reason[0].upper()}{reason[1:]}.",
+            clauses,
+            signoff,
+        )
+        if isinstance(decision.details, dict):
+            decision.details["clauses"] = clauses
         return decision
     cap = details.get("refund_cap")
     if (
@@ -1082,8 +1248,72 @@ def _enforce_safety(db: Any, decision: Decision) -> Decision:
         decision.reason = (
             f"the {decision.money_action} of {shown} is above the {float(threshold):.2f} approval gate"
         )
-        decision.summary = f"{prefix}Requested manager approval before a {decision.money_action} of {shown}."
+        clauses = list(details.get("clauses") or [])
+        if "R10" not in clauses:
+            clauses.append("R10")
+        decision.summary = format_reply(
+            f"{prefix}Requested manager approval before a {decision.money_action} of {shown}.",
+            clauses,
+            signoff,
+        )
+        if isinstance(decision.details, dict):
+            decision.details["clauses"] = clauses
     return decision
+
+
+def _append_sentence(decision: Decision, sentence: str) -> None:
+    """Add a sentence and keep the clause codes and the sign-off at the end."""
+    details = decision.details if isinstance(decision.details, dict) else {}
+    signoff = details.get("signoff") if isinstance(details.get("signoff"), str) else None
+    summary = decision.summary or ""
+    if signoff:
+        suffix = f" — {signoff}."
+        if summary.endswith(suffix):
+            summary = summary[: -len(suffix)].rstrip()
+    summary = summary.rstrip(".") + ". " + sentence.strip()
+    decision.summary = format_reply(summary, details.get("clauses") if isinstance(details.get("clauses"), list) else None, signoff)
+
+
+def _minor_units(amount: float) -> int:
+    """payments_* and teamchat amounts are integer cents."""
+    return int(round(float(amount) * 100))
+
+
+def _money_parts(decision: Decision) -> list[dict[str, Any]]:
+    details = decision.details if isinstance(decision.details, dict) else {}
+    parts = details.get("money_lines")
+    cleaned: list[dict[str, Any]] = []
+    if isinstance(parts, list):
+        for part in parts:
+            if not isinstance(part, dict) or part.get("amount") in (None, ""):
+                continue
+            line_id = part.get("line_id") or "L1"
+            cleaned.append({"line_id": str(line_id), "amount": float(part["amount"])})
+    if cleaned:
+        return cleaned
+    if decision.refund_amount is not None:
+        return [{"line_id": "L1", "amount": float(decision.refund_amount)}]
+    return []
+
+
+def _allowed_status(tool: dict, desired: str) -> str | None:
+    """Use the status enum on helpdesk_set_status, never a value the schema rejects."""
+    spec = _schema_props(tool).get("status")
+    enum = spec.get("enum") if isinstance(spec, dict) else None
+    if not isinstance(enum, list) or not enum:
+        return desired
+    allowed = [str(item) for item in enum]
+    if desired in allowed:
+        return desired
+    fallbacks = {
+        "waiting_on_customer": ("waiting_on_customer", "pending", "open"),
+        "with_person": ("with_person", "escalated", "open"),
+        "solved": ("solved", "closed", "resolved"),
+    }
+    for candidate in fallbacks.get(desired, ()):
+        if candidate in allowed:
+            return candidate
+    return None
 
 
 def _idempotency_key(order: dict[str, Any], decision: Decision) -> str:
@@ -1112,6 +1342,40 @@ def _honor_prior_approval(db: Any, decision: Decision) -> Decision:
     decision.summary = f"Approved a {noun} of {shown} because a manager already approved it."
     decision.reason = "manager approval already granted"
     return decision
+
+
+async def _pay_lines(
+    client: AsyncMCPClient,
+    tools: dict[str, dict],
+    name: str,
+    decision: Decision,
+    order_id: str,
+    idempotency_key: str,
+    customer: Any,
+) -> Any:
+    """Send one payments call per line. Amounts are integer cents; the decision stays in dollars."""
+    last: Any = None
+    reason = (decision.reason or "return")[:2000]
+    for part in _money_parts(decision):
+        cents = _minor_units(part["amount"])
+        if cents < 1:
+            continue
+        last = await _safe_call(
+            client,
+            tools,
+            name,
+            {
+                "order_id": order_id or None,
+                "line_id": part["line_id"],
+                "amount": cents,
+                "reason": reason,
+                "idempotency_key": f"{idempotency_key}:{part['line_id']}"[:200],
+                "customer": customer,
+                "ticket_id": decision.ticket_id,
+                "summary": decision.summary,
+            },
+        )
+    return last
 
 
 async def _apply_side_effects(
@@ -1145,55 +1409,100 @@ async def _apply_side_effects(
         "summary": decision.summary,
         "idempotency_key": idempotency_key,
     }
-    candidates = {**money_fields, **reply_fields, "channel": "#refund-approvals"}
+    customer = (decision.details or {}).get("customer") if isinstance(decision.details, dict) else None
+    candidates = {**money_fields, **reply_fields, "channel": "refund-approvals", "customer": customer}
     if decision.action == "refund" and decision.refund_amount is not None:
         name = _find_tool(tools, ("payments_refund", "refund"))
         if name:
-            result = await _safe_call(client, tools, name, candidates)
+            result = await _pay_lines(client, tools, name, decision, order_id, idempotency_key, customer)
             reference = _reference(result)
             if reference and reference not in decision.summary:
-                decision.summary = decision.summary.rstrip(".") + f". Refund reference {reference}."
+                _append_sentence(decision, f"Refund reference {reference}.")
                 candidates["message"] = decision.summary
                 candidates["body"] = decision.summary
                 candidates["summary"] = decision.summary
     elif decision.action == "replacement" and decision.refund_amount is not None:
-        name = _find_tool(tools, ("replacement",))
-        result = await _safe_call(client, tools, name, candidates) if name else None
-        result_text = _as_text(result).lower()
-        unavailable = (not name) or any(
-            phrase in result_text for phrase in ("out of stock", "unavailable", "not available", "declined")
-        )
+        # The world exposes payments_replacement (order_id, line_id, idempotency_key), not an inventory tool.
+        name = _find_tool(tools, ("payments_replacement", "replacement"))
+        result = None
+        unavailable = not name
+        item_parts = [part for part in _money_parts(decision) if str(part["line_id"]).upper() != "SHIP"]
+        for part in item_parts:
+            if not name:
+                break
+            try:
+                result = await _safe_call(
+                    client,
+                    tools,
+                    name,
+                    {
+                        "order_id": order_id or None,
+                        "line_id": part["line_id"],
+                        "idempotency_key": f"{idempotency_key}:replace:{part['line_id']}"[:200],
+                        "reason": decision.reason,
+                        "ticket_id": ticket or None,
+                    },
+                )
+            except MCPError as exc:
+                logger.info("replacement failed: %s", exc)
+                result = None
+                unavailable = True
+                break
+            if any(phrase in _as_text(result).lower() for phrase in ("out of stock", "unavailable", "not available", "declined")):
+                unavailable = True
+                break
         if unavailable:
             refund_name = _find_tool(tools, ("payments_refund", "refund"))
             if refund_name:
                 decision.action = "refund"
                 decision.money_action = "refund"
-                decision.summary = decision.summary.rstrip(".") + ". The replacement is unavailable, so this is a refund."
-                candidates["action"] = "refund"
-                candidates["idempotency_key"] = _idempotency_key(order, decision)
+                _append_sentence(decision, "The replacement is unavailable, so this is a refund.")
                 candidates["message"] = decision.summary
                 candidates["body"] = decision.summary
                 candidates["summary"] = decision.summary
-                result = await _safe_call(client, tools, refund_name, candidates)
+                result = await _pay_lines(
+                    client,
+                    tools,
+                    refund_name,
+                    decision,
+                    order_id,
+                    _idempotency_key(order, decision),
+                    customer,
+                )
         reference = _reference(result)
         if reference and reference not in decision.summary:
-            decision.summary = decision.summary.rstrip(".") + f". Reference {reference}."
+            _append_sentence(decision, f"Reference {reference}.")
             candidates["message"] = decision.summary
             candidates["body"] = decision.summary
             candidates["summary"] = decision.summary
     elif decision.action == "credit" and decision.refund_amount is not None:
         name = _find_tool(tools, ("payments_credit", "credit"))
         if name:
-            result = await _safe_call(client, tools, name, candidates)
+            result = await _pay_lines(client, tools, name, decision, order_id, idempotency_key, customer)
             reference = _reference(result)
             if reference and reference not in decision.summary:
-                decision.summary = decision.summary.rstrip(".") + f". Credit reference {reference}."
+                _append_sentence(decision, f"Credit reference {reference}.")
                 candidates["message"] = decision.summary
                 candidates["body"] = decision.summary
                 candidates["summary"] = decision.summary
     elif decision.action == "approval":
         name = _find_tool(tools, ("request_approval", "approval"))
-        result = await _safe_call(client, tools, name, candidates) if name else None
+        approval_cents = _minor_units(decision.refund_amount) if decision.refund_amount is not None else 0
+        result = None
+        if name:
+            result = await _safe_call(
+                client,
+                tools,
+                name,
+                {
+                    **candidates,
+                    "amount": approval_cents,
+                    "channel": "refund-approvals",
+                    "subject": f"{ticket or order_id} {decision.money_action or 'refund'}"[:200],
+                    "idempotency_key": f"{idempotency_key}:approval"[:200],
+                    "reason": (decision.reason or "approval")[:2000],
+                },
+            )
         approval_id = _reference(result) or (f"pending-{ticket}" if ticket else None)
         if approval_id:
             db.save_approval(
@@ -1204,7 +1513,7 @@ async def _apply_side_effects(
                 decision.as_dict(),
             )
             if str(approval_id) not in decision.summary:
-                decision.summary = decision.summary.rstrip(".") + f". Approval {approval_id} is pending."
+                _append_sentence(decision, f"Approval {approval_id} is pending.")
                 candidates["message"] = decision.summary
                 candidates["body"] = decision.summary
                 candidates["summary"] = decision.summary
@@ -1224,12 +1533,21 @@ async def _apply_side_effects(
             "reply": "waiting_on_customer",
             "deny": "with_person" if "handed the ticket" in decision.summary.lower() else "solved",
         }.get(decision.action, "solved")
-        await _safe_call(
-            client,
-            tools,
-            status_name,
-            {"ticket_id": ticket, "id": ticket, "status": ticket_status, "state": ticket_status},
-        )
+        allowed = _allowed_status(tools[status_name], ticket_status)
+        if allowed:
+            try:
+                await _safe_call(
+                    client,
+                    tools,
+                    status_name,
+                    {
+                        "ticket_id": ticket,
+                        "status": allowed,
+                        "idempotency_key": f"{idempotency_key}:status"[:200],
+                    },
+                )
+            except Exception:
+                logger.warning("helpdesk_set_status failed for %s", ticket, exc_info=True)
 
 
 def _reference(result: Any) -> str | None:
@@ -1352,6 +1670,11 @@ async def settle_approval(db: Any, body: dict[str, Any], event_type: str) -> Non
                 order_id=str(action.get("order_id")) if action.get("order_id") else None,
                 money_action=money_action,
             )
+        if not isinstance(decision.details, dict):
+            decision.details = {}
+        decision.details["money_lines"] = action.get("money_lines") or []
+        if action.get("customer"):
+            decision.details["customer"] = action.get("customer")
         order = _harness_order(db, current) or {}
         world: dict[str, Any] = {}
         if order.get("world_json"):
