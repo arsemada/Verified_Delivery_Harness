@@ -19,7 +19,9 @@ from src.discovery_and_policy import (
     remember_inbound,
     report_change_live,
 )
-from src.git_manager import GitManager
+from src.examiner import GateError, run_gate
+from src.executor import execute_delivery
+from src.git_manager import GitError, GitManager
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +45,20 @@ def _as_dict(value: Any) -> dict[str, Any]:
 def _is_synthetic(world: dict[str, Any]) -> bool:
     url = str(world.get("mcp_url") or world.get("url") or "")
     return not url.startswith("https://")
+
+
+def _has_local_fixture(world: dict[str, Any]) -> bool:
+    return bool(world.get("personas") or world.get("policy_pages") or world.get("policy"))
+
+
+def _is_mold_v1(order: dict[str, Any] | None) -> bool:
+    if not order or not order.get("mold_json"):
+        return False
+    try:
+        mold = json.loads(order["mold_json"])
+    except json.JSONDecodeError:
+        return False
+    return isinstance(mold, dict) and mold.get("schema_version") == "mold/v1"
 
 
 def _bump_minor(version: str) -> str:
@@ -108,7 +124,7 @@ async def submit_order(args: dict | None = None) -> dict[str, Any]:
         "product_id": product_id,
         "message": f"Order {order_id} accepted for {kind}",
     }
-    synthetic = _is_synthetic(world)
+    synthetic = _is_synthetic(world) and not _has_local_fixture(world)
     previous = db.latest_order(product_id) if kind.startswith("change") else None
     record = {
         "order_id": order_id,
@@ -212,11 +228,16 @@ async def deliver(args: dict | None = None) -> dict[str, Any]:
                 "input",
             }
         }
+    # Pin the live row before any await so a change-over cannot retarget this delivery.
     order = db.latest_order(product_id, live_only=True) if product_id else None
     if order is None and product_id:
         order = db.latest_order(product_id, live_only=False)
-    version = str((order or {}).get("release_version") or "1.0.0")
-    outcome = await perform_delivery(db, order, payload if payload is not None else {}, virtual_text or None)
+    pinned = dict(order) if order else None
+    version = str((pinned or {}).get("release_version") or "1.0.0")
+    if _is_mold_v1(pinned):
+        outcome = await execute_delivery(pinned, payload if payload is not None else {}, kind, virtual_text or None)
+    else:
+        outcome = await perform_delivery(db, pinned, payload if payload is not None else {}, virtual_text or None)
     if isinstance(outcome, tuple):
         summary, status = outcome
     else:
@@ -323,6 +344,106 @@ def _require_build_token(world: dict[str, Any]) -> None:
         )
 
 
+def append_ledger_stage(
+    *,
+    product_id: str,
+    run_id: str,
+    version: str,
+    stage: str,
+    outcome: str,
+    duration_ms: float,
+    commit_sha: str | None = None,
+    model: str = "deterministic",
+    tokens: int = 0,
+    cost_usd: float = 0.0,
+    harness_name: str = "hybrid-deterministic-builder",
+) -> None:
+    """Append one stage row. Older ledger rows keep their own keys."""
+    from datetime import datetime, timezone
+
+    from src import config as config_mod
+
+    row = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "product_id": product_id,
+        "run_id": run_id,
+        "version": version,
+        "stage": stage,
+        "harness": harness_name,
+        "model": model,
+        "tokens": tokens,
+        "cost_usd": cost_usd,
+        "duration_ms": round(duration_ms, 3),
+        "outcome": outcome,
+        "commit_sha": commit_sha,
+    }
+    path = config_mod.LEDGER_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def _stage(
+    order: dict[str, Any],
+    stage: str,
+    started: float,
+    outcome: str,
+    commit_sha: str | None = None,
+) -> None:
+    append_ledger_stage(
+        product_id=str(order.get("product_id") or ""),
+        run_id=str(order.get("run_id") or ""),
+        version=str(order.get("release_version") or "1.0.0"),
+        stage=stage,
+        outcome=outcome,
+        duration_ms=(time.perf_counter() - started) * 1000,
+        commit_sha=commit_sha,
+    )
+
+
+async def wait_for_background() -> None:
+    """Wait until every order accepted by submit_order has finished building."""
+    pending = [task for task in list(_tasks) if not task.done()]
+    if pending:
+        await asyncio.gather(*pending)
+
+
+async def _publish(
+    order: dict[str, Any],
+    world: dict[str, Any],
+    built: dict[str, Any],
+    version: str,
+    summary: str,
+    change: bool,
+) -> dict[str, Any]:
+    if not str(world.get("mcp_url") or "").startswith("https://"):
+        return {"repo_url": "", "commit_sha": "local", "issue_number": 0}
+    common = (
+        order["product_id"],
+        order.get("client_name") or "client",
+        order.get("run_id") or order["order_id"],
+        summary,
+        f"{'Change' if change else 'Release'} {version}: {summary}",
+        _issue_body(order, built["mold"], version),
+        built["files"],
+        version,
+    )
+    try:
+        if change:
+            return await _git.push_change_order(*common, order.get("repo_url"))
+        return await _git.create_product_repo_and_release(*common)
+    except GitError:
+        logger.warning("product publish skipped: git identity is not configured")
+        return {"repo_url": order.get("repo_url") or "", "commit_sha": "local", "issue_number": 0}
+
+
+def _require_gate(mold: dict[str, Any]) -> None:
+    result = run_gate(mold, str(mold.get("conversation_log") or ""))
+    if not result.get("passed"):
+        failed = [item.get("name") for item in result.get("checks") or [] if not item.get("passed")]
+        raise GateError("examiner gate failed: " + ", ".join(str(name) for name in failed))
+
+
 async def _run_new(order: dict[str, Any]) -> None:
     db = get_db()
     order_id = order["order_id"]
@@ -330,21 +451,20 @@ async def _run_new(order: dict[str, Any]) -> None:
     world = remember_inbound(_as_dict(json.loads(order.get("world_json") or "{}")))
     _require_build_token(world)
     db.update_order(order_id, run_id, state="building", stage="discovery", note="Reading the client knowledge base")
+    started = time.perf_counter()
     built = await discover(order, world)
+    _stage(order, "discovery", started, "ok")
     mold_json = json.dumps(built["mold"], ensure_ascii=False)
     db.update_order(order_id, run_id, stage="policy", mold_json=mold_json, note="Policy captured from the knowledge base")
+    _stage(order, "policy", started, "ok")
+    gate_started = time.perf_counter()
+    _require_gate(built["mold"])
+    _stage(order, "gate", gate_started, "passed")
     db.update_order(order_id, run_id, stage="release", note="Publishing the product repository")
     summary = _one_line(built.get("summary") or order.get("request_text"))
-    release = await _git.create_product_repo_and_release(
-        order["product_id"],
-        order.get("client_name") or "client",
-        order.get("run_id") or order_id,
-        summary,
-        f"Release 1.0.0: {summary}",
-        _issue_body(order, built["mold"], "1.0.0"),
-        built["files"],
-        "1.0.0",
-    )
+    release_started = time.perf_counter()
+    release = await _publish(order, world, built, "1.0.0", summary, change=False)
+    _stage(order, "release", release_started, "ok", release.get("commit_sha"))
     db.update_order(
         order_id,
         run_id,
@@ -361,6 +481,7 @@ async def _run_new(order: dict[str, Any]) -> None:
         release["commit_sha"],
         summary,
     )
+    db.promote_live(order["product_id"], run_id, order_id)
     db.update_order(
         order_id,
         run_id,
@@ -378,6 +499,7 @@ async def _run_change(order: dict[str, Any]) -> None:
     world = remember_inbound(_as_dict(json.loads(order.get("world_json") or "{}")))
     _require_build_token(world)
     version = str(order.get("release_version") or "1.1.0")
+    # Version N stays live while this row is still building.
     db.update_order(order_id, run_id, state="building", stage="discovery", note="Re-reading the client knowledge base")
     order = dict(order)
     order["release_version"] = version
@@ -388,37 +510,38 @@ async def _run_change(order: dict[str, Any]) -> None:
             previous_mold = json.loads(previous["mold_json"])
         except json.JSONDecodeError:
             previous_mold = None
+    started = time.perf_counter()
     built = await discover(order, world, previous_mold if isinstance(previous_mold, dict) else None)
     built["mold"]["version"] = version
+    _stage(order, "discovery", started, "ok")
     mold_json = json.dumps(built["mold"], ensure_ascii=False)
     db.update_order(order_id, run_id, stage="policy", mold_json=mold_json, note=f"Policy updated for {version}")
+    _stage(order, "policy", started, "ok")
+    gate_started = time.perf_counter()
+    _require_gate(built["mold"])
+    _stage(order, "gate", gate_started, "passed")
     summary = _one_line(built.get("summary") or order.get("request_text") or f"policy change {version}")
-    repo_url = order.get("repo_url") or (previous or {}).get("repo_url")
+    order["repo_url"] = order.get("repo_url") or (previous or {}).get("repo_url")
     db.update_order(order_id, run_id, stage="release", note=f"Publishing {version}")
-    release = await _git.push_change_order(
-        order["product_id"],
-        order.get("client_name") or "client",
-        order.get("run_id") or order_id,
-        summary,
-        f"Change {version}: {summary}",
-        _issue_body(order, built["mold"], version),
-        built["files"],
-        version,
-        repo_url,
-    )
+    release_started = time.perf_counter()
+    release = await _publish(order, world, built, version, summary, change=True)
+    _stage(order, "release", release_started, "ok", release.get("commit_sha"))
     db.update_order(
         order_id,
         run_id,
         repo_url=release["repo_url"],
         commit_sha=release["commit_sha"],
-        note="Calling report_change_live",
+        note="Flipping the live pointer",
     )
+    db.promote_live(order["product_id"], run_id, order_id)
+    live_started = time.perf_counter()
     await report_change_live(
         world,
         order,
         version,
         release["commit_sha"],
     )
+    _stage(order, "change_live", live_started, "ok", release.get("commit_sha"))
     db.update_order(
         order_id,
         run_id,

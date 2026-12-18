@@ -307,6 +307,29 @@ class Database:
             self._conn.commit()
             return cursor.rowcount
 
+    def promote_live(self, product_id: str, run_id: str, order_id: str) -> None:
+        """Make one order the live version and retire the previous live row in one commit."""
+        now = utc_now()
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE orders
+                SET state = 'superseded', updated_at = ?
+                WHERE product_id = ? AND state = 'live'
+                  AND NOT (run_id = ? AND order_id = ?)
+                """,
+                (now, product_id, run_id, order_id),
+            )
+            self._conn.execute(
+                """
+                UPDATE orders
+                SET state = 'live', stage = 'complete', updated_at = ?
+                WHERE run_id = ? AND order_id = ?
+                """,
+                (now, run_id, order_id),
+            )
+            self._conn.commit()
+
     def update_order(self, order_id: str, run_id: str | None = None, **fields: Any) -> None:
         if not fields:
             return

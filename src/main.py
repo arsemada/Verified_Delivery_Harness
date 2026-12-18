@@ -110,6 +110,7 @@ async def _handle_webhook(item: dict[str, Any]) -> dict[str, Any]:
         first_time = db.mark_webhook(webhook_id, event_type)
         if not first_time:
             logger.info("duplicate webhook %s", webhook_id)
+            return {"ok": True, "duplicate": True}
     await settle_approval(db, {**item, **body, **data}, event_type)
     return {"ok": True}
 
@@ -200,7 +201,13 @@ async def run() -> None:
                 task.add_done_callback(_inbox_tasks.discard)
             except asyncio.CancelledError:
                 raise
-            except (httpx.ReadTimeout, httpx.ConnectError, httpx.TimeoutException, MCPError) as exc:
+            except httpx.TimeoutException:
+                # An idle long-poll can outlive wait_s. Keep the session so a
+                # change order is not dropped during a handshake.
+                logger.warning("inbox poll timed out; keeping the session")
+                await asyncio.sleep(1)
+                continue
+            except (httpx.ConnectError, MCPError) as exc:
                 await _recover_poll(client, exc)
             except Exception as exc:
                 await _recover_poll(client, exc)
