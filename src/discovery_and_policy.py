@@ -8,10 +8,12 @@ import json
 import logging
 import pprint
 import re
+import time
 from typing import Any
 
-from src.config import DELIVERIES_DIR, env
+from src.config import DELIVERIES_DIR, model_name, openai_client, record_model_stage
 from src.mcp_client import AsyncMCPClient, MCPError
+from src.mold import append_conversation, approval_channel, build_mold, render_mold_module
 from src.policy import Decision, decide, extract_policy, format_reply, prepare_case
 
 logger = logging.getLogger(__name__)
@@ -40,7 +42,8 @@ _WRITE_HINTS = (
 )
 _READ_HINTS = ("list", "read", "view", "search", "get", "fetch", "browse", "kb", "file", "doc", "sop", "catalog")
 _FORBIDDEN_COMPLETE = {"webhook_url", "endpoints", "webhook", "callback_url", "endpoint_url"}
-_MAX_TOOL_CALLS = 40
+_MAX_TOOL_CALLS = 90
+_MAX_QUESTIONS = 60
 _MAX_FILE_CHARS = 80_000
 _MAX_CORPUS = 150_000
 _LIST_TOOLS: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -391,15 +394,14 @@ def _render_readme(client_name: str, product_id: str, run_id: str, version: str,
 
 
 def _refine_with_model(corpus: str, extracted: dict[str, Any]) -> dict[str, Any]:
-    api_key = env("OPENAI_API_KEY")
-    if not api_key.startswith("sk-"):
+    client = openai_client()
+    if client is None:
         return extracted
+    chosen = model_name()
+    started = time.perf_counter()
     try:
-        from openai import OpenAI
-
-        client = OpenAI(api_key=api_key, timeout=30.0)
         completion = client.chat.completions.create(
-            model="gpt-4o-mini",
+            model=chosen,
             temperature=0,
             response_format={"type": "json_object"},
             messages=[
@@ -415,9 +417,31 @@ def _refine_with_model(corpus: str, extracted: dict[str, Any]) -> dict[str, Any]
                 {"role": "user", "content": corpus[:12000]},
             ],
         )
+        usage = getattr(completion, "usage", None)
+        prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+        completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+        record_model_stage(
+            product_id="",
+            run_id="",
+            version="",
+            stage="extract",
+            model=chosen,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            duration_ms=(time.perf_counter() - started) * 1000,
+            outcome="ok",
+        )
+        logger.info(
+            "model %s stage=extract prompt_tokens=%s completion_tokens=%s",
+            chosen,
+            prompt_tokens,
+            completion_tokens,
+        )
         proposed = json.loads(completion.choices[0].message.content or "{}")
+        if not isinstance(proposed, dict):
+            raise ValueError("model extract was not a JSON object")
     except Exception:
-        logger.exception("model policy extraction failed; keeping the deterministic extract")
+        logger.exception("model policy extraction failed; keeping the deterministic extract (%s)", chosen)
         return extracted
     merged = dict(extracted)
     for key in ("return_window_days", "approval_above", "auto_refund_at_or_below", "restocking_fee_pct"):
@@ -493,8 +517,8 @@ def _page_ids(result: Any) -> list[str]:
     return found[:40]
 
 
-def _person_ids(result: Any) -> list[tuple[str, str]]:
-    people: list[tuple[str, str]] = []
+def _person_ids(result: Any) -> list[tuple[str, str, str]]:
+    people: list[tuple[str, str, str]] = []
     seen: set[str] = set()
 
     def walk(node: Any) -> None:
@@ -508,7 +532,8 @@ def _person_ids(result: Any) -> list[tuple[str, str]]:
                     if isinstance(persona_id, str) and persona_id and persona_id not in seen:
                         seen.add(persona_id)
                         label = str(person.get("display_name") or person.get("name") or persona_id)
-                        people.append((persona_id, label))
+                        role = str(person.get("role") or person.get("title") or "")
+                        people.append((persona_id, label, role))
             for value in node.values():
                 walk(value)
         elif isinstance(node, list):
@@ -540,6 +565,36 @@ def _view_excerpt(result: Any) -> str:
     return "\n\n".join(parts)[:_MAX_FILE_CHARS]
 
 
+async def _ask_once(
+    client: AsyncMCPClient,
+    tools: dict[str, dict],
+    ask_name: str,
+    persona_id: str,
+    question: str,
+    calls: int,
+    questions_asked: int,
+) -> tuple[str, int, int]:
+    calls += 1
+    questions_asked += 1
+    try:
+        answer = await _safe_call(
+            client,
+            tools,
+            ask_name,
+            {
+                "persona_id": persona_id,
+                "person_id": persona_id,
+                "id": persona_id,
+                "question": question[:500],
+                "message": question[:500],
+            },
+        )
+    except MCPError as exc:
+        logger.info("ask_person %s failed: %s", persona_id, exc)
+        return "", calls, questions_asked
+    return _as_text(answer)[:_MAX_FILE_CHARS], calls, questions_asked
+
+
 def _persona_key(persona_id: str) -> str | None:
     lowered = persona_id.lower().replace("ó", "o")
     for name in _PERSONA_ORDER:
@@ -548,11 +603,31 @@ def _persona_key(persona_id: str) -> str | None:
     return None
 
 
-def _questions_for(persona_id: str) -> tuple[str, ...]:
-    key = _persona_key(persona_id)
-    if key:
-        return _PERSONA_QUESTIONS[key]
-    return _ASK_QUESTIONS
+_GENERIC_TOPICS: tuple[tuple[str, str], ...] = (
+    ("scope", "What work should this app do for {name} ({role}), and which requests are in scope?"),
+    ("rules", "What rule decides a normal case, and which exceptions must go to a person?"),
+    ("limits", "What numeric limit or approval threshold applies, and which channel receives the approval?"),
+    ("schedule", "Which jobs are not a customer message, such as a scheduled summary, and what should each one do?"),
+    ("errors", "What should we do when a system call errors, and which calls are safe to retry?"),
+    ("idempotency", "How is a repeated request recognized so a payment or other write happens only once?"),
+    ("webhook", "How does an approval decision arrive, and what exact channel name do the tools take?"),
+    ("reply", "How should a customer reply be written, and how should it be signed?"),
+)
+
+
+def _generic_questions(name: str, role: str) -> list[tuple[str, str]]:
+    who = name or "the team"
+    job = role or "teammate"
+    return [(topic, template.format(name=who, role=job)[:500]) for topic, template in _GENERIC_TOPICS]
+
+
+def _norm_answer(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", _answer_reply(text).lower()).strip()
+
+
+def _questions_for(persona_id: str, name: str = "", role: str = "") -> list[tuple[str, str]]:
+    """One fact per question. Halden names are not special-cased."""
+    return _generic_questions(name or persona_id, role)
 
 
 def _rule_clauses(corpus: str) -> list[str]:
@@ -648,12 +723,177 @@ def _overlay_policy(base: dict[str, Any], update: dict[str, Any]) -> dict[str, A
     return merged
 
 
+def _split_tools(tool_names: list[str]) -> tuple[list[str], list[str]]:
+    read_tools = [name for name in tool_names if _is_read_tool(name)]
+    write_tools = [name for name in tool_names if _is_write_tool(name)]
+    return read_tools, write_tools
+
+
+def _persona_rules(answers: list[tuple[str, str]]) -> list[dict[str, str]]:
+    rules: list[dict[str, str]] = []
+    for persona_id, packed in answers:
+        topic, _, statement = packed.partition("\n")
+        text = statement.strip() or packed.strip()
+        if not text:
+            continue
+        rules.append(
+            {
+                "id": f"persona-{persona_id}-{topic or len(rules) + 1}",
+                "persona_id": persona_id,
+                "topic": topic or "answer",
+                "statement": text[:500],
+                "reason": f"answer from {persona_id}",
+            }
+        )
+    return rules
+
+
+def _policy_pages_from(sources: dict[str, str]) -> list[tuple[str, str]]:
+    pages: list[tuple[str, str]] = []
+    for key, text in sources.items():
+        if key.startswith("policy:") and text.strip():
+            pages.append((key.split(":", 1)[1], text))
+    return pages
+
+
+def _finish_discover(
+    order: dict[str, Any],
+    previous_mold: dict[str, Any] | None,
+    corpus: str,
+    sources: dict[str, str],
+    people: list[tuple[str, str, str]],
+    tool_names: list[str],
+    answers: list[tuple[str, str]],
+) -> dict[str, Any]:
+    request_text = str(order.get("request_text") or "")
+    version = str(order.get("release_version") or "1.0.0")
+    client_name = str(order.get("client_name") or "client")
+    product_id = str(order.get("product_id") or "")
+    run_id = str(order.get("run_id") or "")
+    summary = _summary(request_text, client_name)
+    read_tools, write_tools = _split_tools(tool_names)
+    personas = [
+        {"id": persona_id, "name": label, "role": role}
+        for persona_id, label, role in people
+    ]
+    mold = build_mold(
+        product_id=product_id,
+        client_name=client_name,
+        run_id=run_id,
+        version=version,
+        summary=summary,
+        request_text=request_text,
+        personas=personas,
+        tools=tool_names,
+        read_tools=read_tools,
+        write_tools=write_tools,
+        policy_pages=_policy_pages_from(sources),
+        persona_rules=_persona_rules(answers),
+        corpus=corpus,
+        previous=previous_mold,
+    )
+    requirements = mold.get("requirements") or []
+    files: dict[str, str] = {
+        "mold.json": json.dumps(mold, ensure_ascii=False, indent=2, sort_keys=True),
+        "mold_module.py": render_mold_module(client_name, version, mold),
+        "README.md": _render_readme(client_name, product_id, run_id, version, summary),
+        "REQUIREMENTS.md": "\n".join(f"- {line}" for line in requirements) + ("\n" if requirements else ""),
+    }
+    for path, text in sources.items():
+        if not _looks_like_path(path):
+            continue
+        files[_safe_name(path)] = text[:_MAX_FILE_CHARS]
+    return {"mold": mold, "files": files, "summary": summary}
+
+
+def _discover_offline(
+    order: dict[str, Any],
+    world: dict[str, Any],
+    previous_mold: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Discovery for a local fixture: personas and policy pages carried on the world."""
+    pages_raw = world.get("policy_pages") or world.get("policy") or []
+    sources: dict[str, str] = {}
+    corpus_parts: list[str] = []
+    if isinstance(pages_raw, list):
+        for page in pages_raw:
+            if not isinstance(page, dict):
+                continue
+            page_id = str(page.get("id") or page.get("page_id") or "policy")
+            text = str(page.get("text") or page.get("body") or "")
+            if text.strip():
+                sources[f"policy:{page_id}"] = text
+                corpus_parts.append(text)
+    people: list[tuple[str, str, str]] = []
+    answers: list[tuple[str, str]] = []
+    run_id = str(order.get("run_id") or "")
+    order_id = str(order.get("order_id") or "")
+    version = str(order.get("release_version") or "1.0.0")
+    questions_asked = 0
+    seen_norm: dict[str, set[str]] = {}
+    for person in world.get("personas") or []:
+        if not isinstance(person, dict) or questions_asked >= _MAX_QUESTIONS:
+            break
+        persona_id = str(person.get("id") or person.get("persona_id") or "")
+        if not persona_id:
+            continue
+        label = str(person.get("name") or persona_id)
+        role = str(person.get("role") or "")
+        people.append((persona_id, label, role))
+        bank = person.get("answers") if isinstance(person.get("answers"), dict) else {}
+        for topic, question in _generic_questions(label, role):
+            if questions_asked >= _MAX_QUESTIONS:
+                break
+            questions_asked += 1
+            answer_text = str(bank.get(topic) or "I don't have anything further on that.")
+            norm = _norm_answer(answer_text)
+            prior = seen_norm.setdefault(persona_id, set())
+            repeated = bool(norm) and norm in prior
+            append_conversation(
+                run_id,
+                order_id=order_id,
+                version=version,
+                persona_id=persona_id,
+                persona_name=label,
+                question=question,
+                answer=answer_text,
+                repeated=repeated,
+                retry_narrowed=False,
+            )
+            if norm:
+                prior.add(norm)
+            if repeated and questions_asked < _MAX_QUESTIONS:
+                questions_asked += 1
+                narrower = f"Only the part about {topic} for {label}. Skip anything you already said."
+                append_conversation(
+                    run_id,
+                    order_id=order_id,
+                    version=version,
+                    persona_id=persona_id,
+                    persona_name=label,
+                    question=narrower,
+                    answer=answer_text,
+                    repeated=True,
+                    retry_narrowed=True,
+                )
+                continue
+            answers.append((persona_id, f"{topic}\n{answer_text}"))
+            corpus_parts.append(answer_text)
+    request_text = str(order.get("request_text") or "")
+    if request_text:
+        corpus_parts.append(request_text)
+    corpus = "\n\n".join(part for part in corpus_parts if part.strip())[:_MAX_CORPUS]
+    return _finish_discover(order, previous_mold, corpus, sources, people, [], answers)
+
+
 async def discover(
     order: dict[str, Any],
     world: dict[str, Any],
     previous_mold: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Read the world KB and return a mold plus the repository files."""
+    if not str(world.get("mcp_url") or "").startswith("https://"):
+        return _discover_offline(order, world, previous_mold)
     corpus_parts: list[str] = []
     sources: dict[str, str] = {}
     tool_names: list[str] = []
@@ -662,7 +902,8 @@ async def discover(
     if url.startswith("https://"):
         client = AsyncMCPClient(url, build_world_token(world), timeout=25.0)
         calls = 0
-        people: list[tuple[str, str]] = []
+        questions_asked = 0
+        people: list[tuple[str, str, str]] = []
         try:
             tools = await _cached_tools(client, url, "factory")
             tool_names = sorted(tools)
@@ -738,35 +979,64 @@ async def discover(
                     ("sam", "Sam Okoro"),
                 ):
                     if any(label.split()[0].lower() in part.lower() for part in corpus_parts):
-                        people.append((persona_id, label))
+                        people.append((persona_id, label, ""))
             if ask_name:
-                people.sort(key=lambda person: (_persona_key(person[0]) is None, _PERSONA_ORDER.index(_persona_key(person[0])) if _persona_key(person[0]) else 99))
-                for persona_id, _label in people:
-                    for question in _questions_for(persona_id):
-                        if calls >= _MAX_TOOL_CALLS:
+                seen_norm: dict[str, set[str]] = {}
+                version = str(order.get("release_version") or "1.0.0")
+                order_id = str(order.get("order_id") or "")
+                run_id = str(order.get("run_id") or "")
+                for persona_id, label, role in people:
+                    for topic, question in _questions_for(persona_id, label, role):
+                        if questions_asked >= _MAX_QUESTIONS or calls >= _MAX_TOOL_CALLS:
                             break
-                        calls += 1
-                        try:
-                            answer = await _safe_call(
-                                client,
-                                tools,
-                                ask_name,
-                                {
-                                    "persona_id": persona_id,
-                                    "person_id": persona_id,
-                                    "id": persona_id,
-                                    "question": question[:500],
-                                    "message": question[:500],
-                                },
+                        answer_text, calls, questions_asked = await _ask_once(
+                            client, tools, ask_name, persona_id, question, calls, questions_asked
+                        )
+                        norm = _norm_answer(answer_text)
+                        prior = seen_norm.setdefault(persona_id, set())
+                        repeated = bool(norm) and norm in prior
+                        append_conversation(
+                            run_id,
+                            order_id=order_id,
+                            version=version,
+                            persona_id=persona_id,
+                            persona_name=label,
+                            question=question,
+                            answer=answer_text,
+                            repeated=repeated,
+                            retry_narrowed=False,
+                        )
+                        if norm:
+                            prior.add(norm)
+                        if repeated and questions_asked < _MAX_QUESTIONS and calls < _MAX_TOOL_CALLS:
+                            narrower = (
+                                f"Only the part about {topic} for {label or persona_id}. "
+                                "Skip anything you already said."
+                            )[:500]
+                            answer_text, calls, questions_asked = await _ask_once(
+                                client, tools, ask_name, persona_id, narrower, calls, questions_asked
                             )
-                        except MCPError as exc:
-                            logger.info("ask_person %s failed: %s", persona_id, exc)
-                            continue
-                        answer_text = _as_text(answer)[:_MAX_FILE_CHARS]
+                            norm2 = _norm_answer(answer_text)
+                            repeated_again = bool(norm2) and norm2 in prior
+                            append_conversation(
+                                run_id,
+                                order_id=order_id,
+                                version=version,
+                                persona_id=persona_id,
+                                persona_name=label,
+                                question=narrower,
+                                answer=answer_text,
+                                repeated=repeated_again,
+                                retry_narrowed=True,
+                            )
+                            if norm2:
+                                prior.add(norm2)
+                            if repeated_again:
+                                continue
                         if answer_text.strip():
-                            sources[f"ask:{persona_id}:{calls}"] = answer_text
+                            sources[f"ask:{persona_id}:{topic}"] = answer_text
                             corpus_parts.append(answer_text)
-                            answers.append((persona_id, answer_text))
+                            answers.append((persona_id, f"{topic}\n{answer_text}"))
         finally:
             await client.aclose()
 
@@ -774,41 +1044,15 @@ async def discover(
     request_text = str(order.get("request_text") or "")
     if request_text and request_text not in corpus:
         corpus = f"{corpus}\n\n{request_text}".strip()
-    extracted = await asyncio.to_thread(_extract_thresholds, corpus)
-    previous_extracted = previous_mold.get("extracted") if isinstance(previous_mold, dict) else None
-    if isinstance(previous_extracted, dict):
-        extracted = _overlay_policy(previous_extracted, extracted)
-    requirements = _requirement_lines(extracted, answers, corpus)
-    version = str(order.get("release_version") or "1.0.0")
-    client_name = str(order.get("client_name") or "client")
-    product_id = str(order.get("product_id") or "")
-    run_id = str(order.get("run_id") or "")
-    summary = _summary(request_text, client_name)
-    mold = {
-        "product_id": product_id,
-        "client_name": client_name,
-        "run_id": run_id,
-        "version": version,
-        "summary": summary,
-        "extracted": extracted,
-        "rules": _rule_clauses(corpus),
-        "rules_text": corpus,
-        "sources": [key for key in sources if not key.startswith("list_") and ":" not in key][:40]
-        or list(sources)[:40],
-        "tools": tool_names,
-        "requirements": requirements,
-    }
-    files: dict[str, str] = {
-        "mold.json": json.dumps(mold, ensure_ascii=False, indent=2, sort_keys=True),
-        "README.md": _render_readme(client_name, product_id, run_id, version, summary),
-        "policy.py": _render_policy_module(client_name, version, extracted),
-        "REQUIREMENTS.md": "\n".join(f"- {line}" for line in requirements) + ("\n" if requirements else ""),
-    }
-    for path, text in sources.items():
-        if not _looks_like_path(path):
-            continue
-        files[_safe_name(path)] = text[:_MAX_FILE_CHARS]
-    return {"mold": mold, "files": files, "summary": summary}
+    return _finish_discover(
+        order,
+        previous_mold if isinstance(previous_mold, dict) else None,
+        corpus,
+        sources,
+        people,
+        tool_names,
+        answers,
+    )
 
 
 def _summary(request_text: str, client_name: str) -> str:
@@ -920,7 +1164,9 @@ async def perform_delivery(
         case_payload = await _hydrate_ticket(client, tools, case_payload, returns_window)
         decision = decide(mold, case_payload, virtual_now)
         decision = _honor_prior_approval(db, decision)
-        await _apply_side_effects(client, tools, decision, db, order or {}, world)
+        await _apply_side_effects(
+            client, tools, decision, db, order or {}, world, channel=approval_channel(mold)
+        )
         status = "deferred" if decision.action == "approval" else "handled"
         return decision.summary, status
     finally:
@@ -980,7 +1226,7 @@ def _count_returns(result: Any) -> int | None:
     return None
 
 
-_ORDER_ID_VALUE = re.compile(r"^HO-\d+$")
+_ORDER_ID_VALUE = re.compile(r"^[A-Z][A-Z0-9]{0,7}-\d{2,}$")
 
 
 def _collect_order_ids(result: Any, key: str | None = None) -> list[str]:
@@ -1079,9 +1325,10 @@ async def _hydrate_ticket(
         blob = " ".join(
             str(merged.get(key) or "") for key in ("text", "message", "body", "subject", "summary")
         )
-        named = re.search(r"\b(HO-\d+)\b", blob)
+        preferred = re.search(r"\border\s+([A-Za-z][A-Za-z0-9]{0,7}-\d{2,})\b", blob, flags=re.I)
+        named = preferred or re.search(r"\b([A-Z][A-Z0-9]{0,7}-\d{2,})\b", blob)
         if named:
-            order_id = named.group(1)
+            order_id = named.group(1).upper()
             merged["order_id"] = order_id
     if not order_id:
         # R9: an email that matches one order is enough. No match, or several, means ask.
@@ -1385,6 +1632,7 @@ async def _apply_side_effects(
     db: Any,
     order: dict[str, Any],
     world: dict[str, Any] | None = None,
+    channel: str = "refund-approvals",
 ) -> None:
     decision = _enforce_safety(db, decision)
     ticket = decision.ticket_id or ""
@@ -1410,7 +1658,7 @@ async def _apply_side_effects(
         "idempotency_key": idempotency_key,
     }
     customer = (decision.details or {}).get("customer") if isinstance(decision.details, dict) else None
-    candidates = {**money_fields, **reply_fields, "channel": "refund-approvals", "customer": customer}
+    candidates = {**money_fields, **reply_fields, "channel": channel, "customer": customer}
     if decision.action == "refund" and decision.refund_amount is not None:
         name = _find_tool(tools, ("payments_refund", "refund"))
         if name:
@@ -1497,7 +1745,7 @@ async def _apply_side_effects(
                 {
                     **candidates,
                     "amount": approval_cents,
-                    "channel": "refund-approvals",
+                    "channel": channel,
                     "subject": f"{ticket or order_id} {decision.money_action or 'refund'}"[:200],
                     "idempotency_key": f"{idempotency_key}:approval"[:200],
                     "reason": (decision.reason or "approval")[:2000],
@@ -1689,7 +1937,23 @@ async def settle_approval(db: Any, body: dict[str, Any], event_type: str) -> Non
             client = AsyncMCPClient(url, deliver_world_token(world), timeout=25.0)
             try:
                 tools = await _cached_tools(client, url, "app")
-                await _apply_side_effects(client, tools, decision, db, order, world)
+                settled_mold: dict[str, Any] = {}
+                if order.get("mold_json"):
+                    try:
+                        parsed_mold = json.loads(order["mold_json"])
+                    except json.JSONDecodeError:
+                        parsed_mold = {}
+                    if isinstance(parsed_mold, dict):
+                        settled_mold = parsed_mold
+                await _apply_side_effects(
+                    client,
+                    tools,
+                    decision,
+                    db,
+                    order,
+                    world,
+                    channel=approval_channel(settled_mold),
+                )
             except Exception:
                 logger.exception("approval settlement failed for %s", lock_key)
                 return
