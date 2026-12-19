@@ -64,6 +64,14 @@ def _conversation_file(run_id: str):
     return path
 
 
+def ensure_conversation_log(run_id: str) -> str:
+    """Create the conversation file even when discovery asked nobody."""
+    path = _conversation_file(run_id)
+    if not path.exists():
+        path.write_text("", encoding="utf-8")
+    return conversation_path(run_id)
+
+
 def append_conversation(
     run_id: str,
     *,
@@ -95,23 +103,48 @@ def append_conversation(
 
 
 def extract_thresholds(text: str) -> dict[str, Any]:
-    """Generic numeric and channel thresholds. The last stated value wins."""
+    """Generic numeric and channel thresholds. A stated approval amount wins."""
     extracted: dict[str, Any] = {}
+    blob = text or ""
     approvals = []
     for pattern in (
+        r"(?:approval|approve|limit)[^\n$€]{0,48}(?:\$|€)\s*(\d+(?:\.\d+)?)",
+        r"(?:\$|€)\s*(\d+(?:\.\d+)?)[^\n]{0,64}(?:approval|approve|need my approval|or more)",
         r"(?:approval|approve|limit)[^\n$]{0,48}\$(\d+(?:\.\d+)?)",
         r"\$(\d+(?:\.\d+)?)[^\n]{0,48}(?:approval|approve|limit)",
     ):
-        approvals.extend(re.finditer(pattern, text or "", flags=re.I))
+        approvals.extend(re.finditer(pattern, blob, flags=re.I))
     if approvals:
         approvals.sort(key=lambda match: match.start())
         extracted["approval_above"] = float(approvals[-1].group(1))
-    windows = list(re.finditer(r"\b(\d{1,4})\s+days?\b", text or "", flags=re.I))
+    windows = list(re.finditer(r"\b(\d{1,4})\s+days?\b", blob, flags=re.I))
     if windows:
         extracted["window_days"] = int(windows[-1].group(1))
-    channels = list(re.finditer(r"#([A-Za-z0-9][A-Za-z0-9_-]{1,48})", text or ""))
-    if channels:
-        extracted["approval_channel"] = channels[-1].group(1)
+    cutoff = re.search(r"\b(\d{1,3})\s+hours?\b", blob, flags=re.I)
+    if cutoff:
+        extracted["change_cutoff_hours"] = int(cutoff.group(1))
+    office = re.search(
+        r"office-[^\n]{0,120}#([A-Za-z0-9][A-Za-z0-9_-]{1,48})",
+        blob,
+        flags=re.I,
+    )
+    if office:
+        extracted["office_customer_prefix"] = "office-"
+        extracted["office_approval_channel"] = office.group(1)
+    approval_channels = []
+    for match in re.finditer(r"#([A-Za-z0-9][A-Za-z0-9_-]{1,48})", blob):
+        start = max(0, match.start() - 80)
+        window = blob[start:match.end() + 40].lower()
+        if "approv" in window or "channel" in window:
+            approval_channels.append(match.group(1))
+    if "accounts" in approval_channels:
+        extracted["approval_channel"] = "accounts"
+    elif approval_channels:
+        extracted["approval_channel"] = approval_channels[-1]
+    else:
+        channels = list(re.finditer(r"#([A-Za-z0-9][A-Za-z0-9_-]{1,48})", blob))
+        if channels:
+            extracted["approval_channel"] = channels[-1].group(1)
     return extracted
 
 
@@ -151,7 +184,7 @@ def _policy_rules(pages: list[tuple[str, str]]) -> list[dict[str, str]]:
         if not chunks and text.strip():
             chunks = [text.strip()]
         for index, chunk in enumerate(chunks, start=1):
-            if len(chunk) < 12:
+            if len(chunk) < 12 or chunk[:1] in {'"', "{", "}"} or chunk.endswith(("{", "}")):
                 continue
             rules.append(
                 _rule(

@@ -93,6 +93,38 @@ def _check(name: str, passed: bool, detail: str = "") -> dict[str, Any]:
     return row
 
 
+def _tool_names(mold: dict[str, Any]) -> list[str]:
+    names: list[str] = []
+    for tool in mold.get("tools") or []:
+        if isinstance(tool, str) and tool.strip():
+            names.append(tool.strip())
+        elif isinstance(tool, dict) and str(tool.get("name") or "").strip():
+            names.append(str(tool.get("name")).strip())
+    return names
+
+
+def _conversation_check(mold: dict[str, Any], conversation_path: str | None) -> dict[str, Any]:
+    """A world with no ask_person tool has nothing to log. Otherwise require JSONL."""
+    if "ask_person" not in _tool_names(mold):
+        return _check("conversation_log", True, "no ask_person tool in world")
+    rel = conversation_path or mold.get("conversation_log")
+    if not isinstance(rel, str) or not rel.strip():
+        return _check("conversation_log", False, "conversation log path missing")
+    path = config.DATA_DIR / rel
+    if not path.is_file():
+        return _check("conversation_log", False, rel)
+    lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if not lines:
+        return _check("conversation_log", False, "conversation log is empty")
+    try:
+        for line in lines:
+            if not isinstance(json.loads(line), dict):
+                return _check("conversation_log", False, "conversation log is not valid JSONL")
+    except json.JSONDecodeError:
+        return _check("conversation_log", False, "conversation log is not valid JSONL")
+    return _check("conversation_log", True, rel)
+
+
 def run_gate(mold: dict[str, Any], conversation_path: str | None = None) -> dict[str, Any]:
     """Validate the mold and run the money checks twice. Writes ledger/gate_results.jsonl."""
     checks: list[dict[str, Any]] = []
@@ -121,10 +153,7 @@ def run_gate(mold: dict[str, Any], conversation_path: str | None = None) -> dict
         if isinstance(rule, dict) and rule.get("source") == "default" and rule.get("id") not in default_ids
     ]
     checks.append(_check("marked_defaults", not unmarked, ",".join(str(item) for item in unmarked)))
-    rel = conversation_path or mold.get("conversation_log")
-    if isinstance(rel, str) and rel.strip():
-        path = config.DATA_DIR / rel
-        checks.append(_check("conversation_log", path.is_file(), rel))
+    checks.append(_conversation_check(mold, conversation_path))
     money_first = _money_checks()
     money_second = _money_checks()
     checks.append(

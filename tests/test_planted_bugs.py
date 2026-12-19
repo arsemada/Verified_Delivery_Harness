@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import json
 
+import asyncio
+
 from src import config
+from src.discovery_and_policy import discover
 from src.examiner import read_customer_text, refund_effect, run_gate
 from src.mold import SCHEMA_VERSION, utc_now
 
@@ -93,3 +96,29 @@ def test_gate_runs_money_checks_twice(tmp_path, monkeypatch) -> None:
     saved = (tmp_path / "ledger" / "gate_results.jsonl").read_text(encoding="utf-8").strip().splitlines()
     assert len(saved) == 2
     assert json.loads(saved[0])["passed"] is True
+
+
+def test_gate_passes_when_world_has_no_ask_person(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    order = {
+        "order_id": "check-order-1",
+        "run_id": "run-no-ask",
+        "product_id": "prod-check",
+        "client_name": "Contract check shop",
+        "request_text": "Refund what each ticket asks for.",
+        "release_version": "1.0.0",
+    }
+    world = {
+        "policy_pages": [
+            {"id": "shop", "text": "Refund the amount the ticket asks for."},
+        ]
+    }
+    built = asyncio.run(discover(order, world))
+    mold = built["mold"]
+    assert "ask_person" not in (mold.get("tools") or [])
+    log = tmp_path / mold["conversation_log"]
+    assert log.is_file()
+    result = run_gate(mold, mold["conversation_log"])
+    assert result["passed"] is True
+    detail = next(item["detail"] for item in result["checks"] if item["name"] == "conversation_log")
+    assert detail == "no ask_person tool in world"
