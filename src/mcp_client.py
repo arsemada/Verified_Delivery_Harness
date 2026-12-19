@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from typing import Any
 
 import httpx
@@ -12,8 +13,10 @@ import httpx
 logger = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = "2024-11-05"
-BACKOFF_SECONDS = (0.5, 1.0, 2.0, 4.0)
+BACKOFF_SECONDS = (2.0, 4.0, 8.0)
 RETRY_STATUSES = {502, 503, 504}
+WORLD_READ_TIMEOUT_S = 60.0
+_WATCH_METHODS = {"initialize", "tools/list"}
 
 
 class MCPError(RuntimeError):
@@ -59,6 +62,34 @@ def _parse_sse(body: str) -> dict[str, Any] | None:
     return messages[-1]
 
 
+def sse_message_complete(body: str) -> bool:
+    """True when the SSE text already contains one JSON-RPC result or error."""
+    parsed = _parse_sse(body)
+    return isinstance(parsed, dict) and ("result" in parsed or "error" in parsed)
+
+
+class _BufferedResponse:
+    def __init__(self, status_code: int, headers: httpx.Headers, text: str):
+        self.status_code = status_code
+        self.headers = headers
+        self.text = text
+
+
+async def _read_mcp_body(response: httpx.Response) -> str:
+    """Read a JSON body fully. For SSE, stop at the first JSON-RPC result."""
+    content_type = (response.headers.get("content-type") or "").lower()
+    if "text/event-stream" not in content_type:
+        raw = await response.aread()
+        return raw.decode(response.encoding or "utf-8", errors="replace")
+    chunks: list[str] = []
+    async for piece in response.aiter_text():
+        chunks.append(piece)
+        text = "".join(chunks)
+        if sse_message_complete(text):
+            return text
+    return "".join(chunks)
+
+
 def unwrap_tool_result(result: Any) -> Any:
     """If content is a text part, parse it as JSON when it is valid JSON."""
     if not isinstance(result, dict):
@@ -87,7 +118,7 @@ class AsyncMCPClient:
         self,
         url: str,
         bearer_token: str | None = None,
-        timeout: float = 90.0,
+        timeout: float = WORLD_READ_TIMEOUT_S,
         retry_transient: bool = True,
     ):
         self.url = url
@@ -98,7 +129,9 @@ class AsyncMCPClient:
         self._client: httpx.AsyncClient | None = None
         self._initialized = False
         self._init_lock = asyncio.Lock()
+        self._rpc_lock = asyncio.Lock()
         self._next_id = 1
+        self.shared_session = False
 
     def _headers(self) -> dict[str, str]:
         headers = {
@@ -132,30 +165,67 @@ class AsyncMCPClient:
         self._initialized = False
         await self.aclose()
 
-    async def _post_once(self, payload: dict[str, Any]) -> httpx.Response:
+    async def _post_once(self, payload: dict[str, Any]) -> _BufferedResponse:
         client = await self._http()
-        return await client.post(self.url, headers=self._headers(), json=payload)
+        async with client.stream(
+            "POST", self.url, headers=self._headers(), json=payload
+        ) as response:
+            text = await _read_mcp_body(response)
+            return _BufferedResponse(response.status_code, response.headers, text)
 
-    async def _post(self, payload: dict[str, Any]) -> httpx.Response:
+    async def _post(self, payload: dict[str, Any]) -> _BufferedResponse:
         last_error: Exception | None = None
         attempts = len(BACKOFF_SECONDS) + 1
+        method = str(payload.get("method") or "request")
+        watch = method in _WATCH_METHODS
         for attempt in range(attempts):
+            started = time.perf_counter()
             try:
                 response = await self._post_once(payload)
             except (httpx.TimeoutException, httpx.ConnectError) as exc:
+                elapsed_ms = (time.perf_counter() - started) * 1000
+                detail = str(exc) or repr(exc)
+                logger.warning(
+                    "MCP %s attempt %s/%s failed %s elapsed_ms=%.0f detail=%s",
+                    method,
+                    attempt + 1,
+                    attempts,
+                    type(exc).__name__,
+                    elapsed_ms,
+                    detail,
+                )
                 if not self.retry_transient:
                     raise
                 last_error = exc
                 if attempt >= len(BACKOFF_SECONDS):
                     raise
                 delay = BACKOFF_SECONDS[attempt]
-                logger.warning("MCP timeout, retrying in %.1fs (%s)", delay, exc)
+                logger.warning(
+                    "MCP %s retrying in %.1fs after %s",
+                    method,
+                    delay,
+                    type(exc).__name__,
+                )
                 await asyncio.sleep(delay)
                 continue
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            if watch:
+                logger.info(
+                    "MCP %s attempt %s/%s status=%s content_type=%s elapsed_ms=%.0f",
+                    method,
+                    attempt + 1,
+                    attempts,
+                    response.status_code,
+                    response.headers.get("content-type"),
+                    elapsed_ms,
+                )
             if response.status_code in RETRY_STATUSES and attempt < len(BACKOFF_SECONDS):
                 delay = BACKOFF_SECONDS[attempt]
                 logger.warning(
-                    "MCP HTTP %s, retrying in %.1fs", response.status_code, delay
+                    "MCP %s HTTP %s, retrying in %.1fs",
+                    method,
+                    response.status_code,
+                    delay,
                 )
                 await asyncio.sleep(delay)
                 continue
@@ -186,28 +256,30 @@ class AsyncMCPClient:
         raise MCPError("MCP response JSON was not an object")
 
     async def _rpc(self, method: str, params: dict[str, Any] | None = None) -> Any:
-        message: dict[str, Any] = {
-            "jsonrpc": "2.0",
-            "id": self._next_id,
-            "method": method,
-        }
-        self._next_id += 1
-        if params is not None:
-            message["params"] = params
-        response = await self._post(message)
-        decoded = self._decode(response)
-        if not decoded:
-            raise MCPError(f"{method} returned an empty body")
-        if decoded.get("error"):
-            error = decoded["error"]
-            if isinstance(error, dict):
-                raise MCPError(str(error.get("message") or error), error.get("code"))
-            raise MCPError(str(error))
-        return decoded.get("result")
+        async with self._rpc_lock:
+            message: dict[str, Any] = {
+                "jsonrpc": "2.0",
+                "id": self._next_id,
+                "method": method,
+            }
+            self._next_id += 1
+            if params is not None:
+                message["params"] = params
+            response = await self._post(message)
+            decoded = self._decode(response)
+            if not decoded:
+                raise MCPError(f"{method} returned an empty body")
+            if decoded.get("error"):
+                error = decoded["error"]
+                if isinstance(error, dict):
+                    raise MCPError(str(error.get("message") or error), error.get("code"))
+                raise MCPError(str(error))
+            return decoded.get("result")
 
     async def _notify(self, method: str) -> None:
-        response = await self._post({"jsonrpc": "2.0", "method": method})
-        self._decode(response)
+        async with self._rpc_lock:
+            response = await self._post({"jsonrpc": "2.0", "method": method})
+            self._decode(response)
 
     async def ensure_initialized(self) -> None:
         if self._initialized:
