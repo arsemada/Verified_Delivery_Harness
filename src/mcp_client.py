@@ -16,6 +16,7 @@ PROTOCOL_VERSION = "2024-11-05"
 BACKOFF_SECONDS = (2.0, 4.0, 8.0)
 RETRY_STATUSES = {502, 503, 504}
 WORLD_READ_TIMEOUT_S = 60.0
+DEFAULT_MAX_ATTEMPTS = 4
 _WATCH_METHODS = {"initialize", "tools/list"}
 
 
@@ -120,18 +121,23 @@ class AsyncMCPClient:
         bearer_token: str | None = None,
         timeout: float = WORLD_READ_TIMEOUT_S,
         retry_transient: bool = True,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     ):
         self.url = url
         self.bearer_token = bearer_token or None
         self.timeout = timeout
         self.retry_transient = retry_transient
+        self.max_attempts = max(1, int(max_attempts))
         self.session_id: str | None = None
         self._client: httpx.AsyncClient | None = None
         self._initialized = False
         self._init_lock = asyncio.Lock()
-        self._rpc_lock = asyncio.Lock()
+        self._tools_lock = asyncio.Lock()
+        self._id_lock = asyncio.Lock()
         self._next_id = 1
         self.shared_session = False
+        self.delivery_mode = False
+        self._tools_cache: list[dict[str, Any]] | None = None
 
     def _headers(self) -> dict[str, str]:
         headers = {
@@ -151,6 +157,7 @@ class AsyncMCPClient:
             self._client = httpx.AsyncClient(
                 timeout=httpx.Timeout(self.timeout, connect=15.0),
                 follow_redirects=True,
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
             )
         return self._client
 
@@ -163,6 +170,7 @@ class AsyncMCPClient:
         """Drop the MCP session and the HTTP connection so the next call handshakes again."""
         self.session_id = None
         self._initialized = False
+        self._tools_cache = None
         await self.aclose()
 
     async def _post_once(self, payload: dict[str, Any]) -> _BufferedResponse:
@@ -173,9 +181,14 @@ class AsyncMCPClient:
             text = await _read_mcp_body(response)
             return _BufferedResponse(response.status_code, response.headers, text)
 
-    async def _post(self, payload: dict[str, Any]) -> _BufferedResponse:
+    def _attempt_budget(self, attempts: int | None) -> int:
+        if attempts is None:
+            return max(1, int(self.max_attempts or DEFAULT_MAX_ATTEMPTS))
+        return max(1, int(attempts))
+
+    async def _post(self, payload: dict[str, Any], attempts: int | None = None) -> _BufferedResponse:
         last_error: Exception | None = None
-        attempts = len(BACKOFF_SECONDS) + 1
+        attempts = self._attempt_budget(attempts)
         method = str(payload.get("method") or "request")
         watch = method in _WATCH_METHODS
         for attempt in range(attempts):
@@ -197,9 +210,9 @@ class AsyncMCPClient:
                 if not self.retry_transient:
                     raise
                 last_error = exc
-                if attempt >= len(BACKOFF_SECONDS):
+                if attempt + 1 >= attempts:
                     raise
-                delay = BACKOFF_SECONDS[attempt]
+                delay = BACKOFF_SECONDS[min(attempt, len(BACKOFF_SECONDS) - 1)]
                 logger.warning(
                     "MCP %s retrying in %.1fs after %s",
                     method,
@@ -219,8 +232,8 @@ class AsyncMCPClient:
                     response.headers.get("content-type"),
                     elapsed_ms,
                 )
-            if response.status_code in RETRY_STATUSES and attempt < len(BACKOFF_SECONDS):
-                delay = BACKOFF_SECONDS[attempt]
+            if response.status_code in RETRY_STATUSES and attempt + 1 < attempts:
+                delay = BACKOFF_SECONDS[min(attempt, len(BACKOFF_SECONDS) - 1)]
                 logger.warning(
                     "MCP %s HTTP %s, retrying in %.1fs",
                     method,
@@ -255,31 +268,36 @@ class AsyncMCPClient:
             return parsed
         raise MCPError("MCP response JSON was not an object")
 
-    async def _rpc(self, method: str, params: dict[str, Any] | None = None) -> Any:
-        async with self._rpc_lock:
-            message: dict[str, Any] = {
-                "jsonrpc": "2.0",
-                "id": self._next_id,
-                "method": method,
-            }
+    async def _rpc(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        attempts: int | None = None,
+    ) -> Any:
+        async with self._id_lock:
+            request_id = self._next_id
             self._next_id += 1
-            if params is not None:
-                message["params"] = params
-            response = await self._post(message)
-            decoded = self._decode(response)
-            if not decoded:
-                raise MCPError(f"{method} returned an empty body")
-            if decoded.get("error"):
-                error = decoded["error"]
-                if isinstance(error, dict):
-                    raise MCPError(str(error.get("message") or error), error.get("code"))
-                raise MCPError(str(error))
-            return decoded.get("result")
+        message: dict[str, Any] = {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": method,
+        }
+        if params is not None:
+            message["params"] = params
+        response = await self._post(message, attempts=attempts)
+        decoded = self._decode(response)
+        if not decoded:
+            raise MCPError(f"{method} returned an empty body")
+        if decoded.get("error"):
+            error = decoded["error"]
+            if isinstance(error, dict):
+                raise MCPError(str(error.get("message") or error), error.get("code"))
+            raise MCPError(str(error))
+        return decoded.get("result")
 
     async def _notify(self, method: str) -> None:
-        async with self._rpc_lock:
-            response = await self._post({"jsonrpc": "2.0", "method": method})
-            self._decode(response)
+        response = await self._post({"jsonrpc": "2.0", "method": method})
+        self._decode(response)
 
     async def ensure_initialized(self) -> None:
         if self._initialized:
@@ -307,21 +325,35 @@ class AsyncMCPClient:
             self._initialized = True
 
     async def list_tools(self) -> list[dict[str, Any]]:
-        await self.ensure_initialized()
-        result = await self._rpc("tools/list", {})
-        data = unwrap_tool_result(result)
-        if isinstance(data, dict):
-            tools = data.get("tools", [])
-            return [tool for tool in tools if isinstance(tool, dict)]
-        if isinstance(data, list):
-            return [tool for tool in data if isinstance(tool, dict)]
-        return []
+        if self._tools_cache is not None:
+            return list(self._tools_cache)
+        async with self._tools_lock:
+            if self._tools_cache is not None:
+                return list(self._tools_cache)
+            await self.ensure_initialized()
+            result = await self._rpc("tools/list", {})
+            data = unwrap_tool_result(result)
+            if isinstance(data, dict):
+                tools = data.get("tools", [])
+                listed = [tool for tool in tools if isinstance(tool, dict)]
+            elif isinstance(data, list):
+                listed = [tool for tool in data if isinstance(tool, dict)]
+            else:
+                listed = []
+            self._tools_cache = listed
+            return list(listed)
 
-    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        attempts: int | None = None,
+    ) -> Any:
         await self.ensure_initialized()
         result = await self._rpc(
             "tools/call",
             {"name": name, "arguments": arguments or {}},
+            attempts=attempts,
         )
         if isinstance(result, dict) and result.get("isError"):
             text = unwrap_tool_result(result)
