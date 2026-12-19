@@ -35,6 +35,7 @@ class Database:
 
     def _create_tables(self) -> None:
         self._migrate_order_key()
+        self._migrate_delivery_key()
         self._conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS inbox_replies (
@@ -64,8 +65,8 @@ class Database:
                 PRIMARY KEY (run_id, order_id)
             );
             CREATE TABLE IF NOT EXISTS deliveries (
-                request_id TEXT PRIMARY KEY,
-                run_id TEXT,
+                run_id TEXT NOT NULL,
+                request_id TEXT NOT NULL,
                 product_id TEXT,
                 kind TEXT,
                 virtual_now TEXT,
@@ -75,7 +76,8 @@ class Database:
                 summary TEXT,
                 response_json TEXT,
                 latency_ms REAL,
-                created_at TEXT
+                created_at TEXT,
+                PRIMARY KEY (run_id, request_id)
             );
             CREATE TABLE IF NOT EXISTS webhooks_seen (
                 webhook_id TEXT PRIMARY KEY,
@@ -151,6 +153,50 @@ class Database:
                 ON orders(product_id, updated_at);
             CREATE INDEX IF NOT EXISTS idx_orders_order_id
                 ON orders(order_id, updated_at);
+            """
+        )
+        self._conn.commit()
+
+    def _migrate_delivery_key(self) -> None:
+        """Move deliveries from PRIMARY KEY(request_id) to PRIMARY KEY(run_id, request_id)."""
+        exists = self._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'deliveries'"
+        ).fetchone()
+        if not exists:
+            return
+        columns = self._conn.execute("PRAGMA table_info(deliveries)").fetchall()
+        primary = [row["name"] for row in sorted(columns, key=lambda item: item["pk"]) if row["pk"]]
+        if primary == ["run_id", "request_id"]:
+            return
+        self._conn.executescript(
+            """
+            DROP TABLE IF EXISTS deliveries_v2;
+            CREATE TABLE deliveries_v2 (
+                run_id TEXT NOT NULL,
+                request_id TEXT NOT NULL,
+                product_id TEXT,
+                kind TEXT,
+                virtual_now TEXT,
+                payload_json TEXT,
+                status TEXT,
+                served_by_version TEXT,
+                summary TEXT,
+                response_json TEXT,
+                latency_ms REAL,
+                created_at TEXT,
+                PRIMARY KEY (run_id, request_id)
+            );
+            INSERT INTO deliveries_v2 (
+                run_id, request_id, product_id, kind, virtual_now, payload_json,
+                status, served_by_version, summary, response_json, latency_ms, created_at
+            )
+            SELECT
+                COALESCE(NULLIF(run_id, ''), ''),
+                request_id, product_id, kind, virtual_now, payload_json,
+                status, served_by_version, summary, response_json, latency_ms, created_at
+            FROM deliveries;
+            DROP TABLE deliveries;
+            ALTER TABLE deliveries_v2 RENAME TO deliveries;
             """
         )
         self._conn.commit()
@@ -346,10 +392,12 @@ class Database:
             self._conn.execute(sql, values)
             self._conn.commit()
 
-    def get_delivery(self, request_id: str) -> dict[str, Any] | None:
+    def get_delivery(self, request_id: str, run_id: str | None = None) -> dict[str, Any] | None:
+        """Return the cached delivery for this run. A request_id from another run is ignored."""
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM deliveries WHERE request_id = ?", (request_id,)
+                "SELECT * FROM deliveries WHERE run_id = ? AND request_id = ?",
+                (run_id or "", request_id),
             ).fetchone()
         return dict(row) if row else None
 
@@ -368,7 +416,7 @@ class Database:
                     """,
                     {
                         "request_id": row["request_id"],
-                        "run_id": row.get("run_id"),
+                        "run_id": row.get("run_id") or "",
                         "product_id": row.get("product_id"),
                         "kind": row.get("kind"),
                         "virtual_now": row.get("virtual_now"),

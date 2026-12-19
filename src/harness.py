@@ -12,6 +12,7 @@ from typing import Any
 from src.config import DELIVERIES_DIR
 from src.db import get_db
 from src.discovery_and_policy import (
+    build_change_from_live,
     build_world_token,
     discover,
     mark_build_complete,
@@ -198,12 +199,12 @@ async def deliver(args: dict | None = None) -> dict[str, Any]:
     if not request_id:
         request_id = "missing-request-id"
     db = get_db()
-    existing = db.get_delivery(request_id)
+    run_id = str(args.get("run_id") or "")
+    existing = db.get_delivery(request_id, run_id)
     if existing and existing.get("response_json"):
         return json.loads(existing["response_json"])
 
     started = time.perf_counter()
-    run_id = str(args.get("run_id") or "")
     product_id = str(args.get("product_id") or "")
     kind = str(args.get("kind") or "")
     virtual_now = args.get("virtual_now")
@@ -274,7 +275,7 @@ async def deliver(args: dict | None = None) -> dict[str, Any]:
         }
     )
     if not inserted:
-        raced = db.get_delivery(request_id)
+        raced = db.get_delivery(request_id, run_id)
         if raced and raced.get("response_json"):
             return json.loads(raced["response_json"])
     _append_delivery_log(
@@ -542,7 +543,11 @@ async def _run_change(order: dict[str, Any]) -> None:
         except json.JSONDecodeError:
             previous_mold = None
     started = time.perf_counter()
-    built = await discover(order, world, previous_mold if isinstance(previous_mold, dict) else None)
+    same_run = bool(previous) and str(previous.get("run_id") or "") == run_id
+    if isinstance(previous_mold, dict) and previous_mold.get("rules") and same_run:
+        built = build_change_from_live(order, previous_mold)
+    else:
+        built = await discover(order, world, previous_mold if isinstance(previous_mold, dict) else None)
     built["mold"]["version"] = version
     _stage(order, "discovery", started, "ok")
     mold_json = json.dumps(built["mold"], ensure_ascii=False)
