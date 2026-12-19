@@ -17,6 +17,7 @@ from src.config import DELIVERIES_DIR, model_name, openai_client, record_model_s
 from src.mcp_client import AsyncMCPClient, MCPError
 from src.mold import (
     append_conversation,
+    apply_change_order,
     approval_channel,
     build_mold,
     ensure_conversation_log,
@@ -37,30 +38,48 @@ _WRITE_HINTS = (
     "approval",
     "complete",
     "webhook",
-    "post_",
+    "post",
     "send",
     "delete",
     "mark_",
-    "report_",
+    "report",
     "issue",
     "create",
     "update",
     "write",
     "comment",
+    "skip",
+    "pause",
+    "cancel",
+    "swap",
+    "merge",
+    "set_status",
+    "file_",
 )
 _READ_HINTS = ("list", "read", "view", "search", "get", "fetch", "browse", "kb", "file", "doc", "sop", "catalog")
 _FORBIDDEN_COMPLETE = {"webhook_url", "endpoints", "webhook", "callback_url", "endpoint_url"}
 _MAX_TOOL_CALLS = 90
 _MAX_QUESTIONS = 60
+_LARKSPUR_QUESTIONS = 20
+_LARKSPUR_PERSONAS: tuple[tuple[str, str, str], ...] = (
+    ("roisin", "Róisín", "customer care"),
+    ("declan", "Declan", "kitchen"),
+    ("aoife", "Aoife", "accounts"),
+    ("tomas", "Tomás", "office"),
+)
 _MAX_FILE_CHARS = 80_000
 _MAX_CORPUS = 150_000
 _LIST_TOOLS: dict[tuple[str, str], list[dict[str, Any]]] = {}
 _WORKING_WORLD_TOKEN: dict[tuple[str, str, str], str] = {}
 _RUN_WORLD: dict[str, dict[str, Any]] = {}
+_RUN_DELIVERY: dict[str, dict[str, Any]] = {}
 _FACTORY_INIT_ATTEMPTS = 3
 _FACTORY_INIT_TIMEOUT_S = 15.0
 _FACTORY_INIT_BACKOFF_S = (2.0, 4.0)
 _DELIVERY_INIT_TIMEOUT_S = 15.0
+_DELIVERY_CALL_TIMEOUT_S = 12.0
+_DELIVERY_READ_ATTEMPTS = 2
+_DELIVERY_WRITE_ATTEMPTS = 1
 _ASK_QUESTIONS = (
     "What are the return and refund rules, including the window in days and what gets refunded?",
     "Which cases are exceptions that go to a person, and how should the customer reply be written?",
@@ -190,22 +209,28 @@ async def release_world_client(client: AsyncMCPClient | None) -> None:
 
 
 def cached_run_tools(run_id: str) -> dict[str, dict]:
-    session = _RUN_WORLD.get(run_id) or {}
+    session = _RUN_DELIVERY.get(run_id) or {}
     tools = session.get("tools")
     return tools if isinstance(tools, dict) else {}
 
 
+def remember_delivery_tools(run_id: str, tools: dict[str, dict]) -> None:
+    session = _RUN_DELIVERY.get(run_id)
+    if isinstance(session, dict):
+        session["tools"] = tools
+
+
 async def _open_delivery_client(url: str, world: dict[str, Any], run_id: str) -> AsyncMCPClient:
-    """Reuse the run's working client. Otherwise probe each token once for 15s."""
-    session = _RUN_WORLD.get(run_id) if run_id else None
+    """Open the runtime client. Live tickets are visible to app_token, not the build session."""
+    session = _RUN_DELIVERY.get(run_id) if run_id else None
     cached_client = session.get("client") if isinstance(session, dict) else None
     if isinstance(cached_client, AsyncMCPClient) and session.get("url") == url:
         return cached_client
 
     candidates = world_token_candidates(world)
-    preferred = str((session or {}).get("token") or "")
-    if preferred:
-        candidates.sort(key=lambda item: 0 if item[1] == preferred else 1)
+    app = str(world.get("app_token") or "").strip()
+    if app:
+        candidates.sort(key=lambda item: 0 if item[1] == app else 1)
     elif not candidates:
         fallback = deliver_world_token(world)
         if fallback:
@@ -232,11 +257,26 @@ async def _open_delivery_client(url: str, world: dict[str, Any], run_id: str) ->
             await client.aclose()
             raise
         logger.info("world initialize succeeded token=%s attempt=1/1", name)
-        client.timeout = _DELIVERY_INIT_TIMEOUT_S
-        client.retry_transient = False
+        client.timeout = _DELIVERY_CALL_TIMEOUT_S
+        client.retry_transient = True
+        client.max_attempts = _DELIVERY_READ_ATTEMPTS
+        client.delivery_mode = True
         await client.aclose()
+        tools: dict[str, dict] = {}
+        try:
+            listed = await _cached_tools(client, url, "app")
+            tools = listed
+        except Exception as exc:
+            logger.warning("delivery tools/list failed: %s", type(exc).__name__)
         if run_id:
-            remember_run_world(run_id, url, world, client)
+            client.shared_session = True
+            _RUN_DELIVERY[run_id] = {
+                "url": url,
+                "token": token,
+                "token_name": name,
+                "client": client,
+                "tools": tools,
+            }
         return client
     if last_timeout is not None:
         raise last_timeout
@@ -253,7 +293,7 @@ async def open_world_client(
     """Open a world client for one role.
 
     Build calls stay on factory_token and retry that token. Runtime deliveries
-    reuse the token that already succeeded for the run, and fall back once.
+    open app_token first, because live tickets are not on the build session.
     """
     if role == "delivery":
         return await _open_delivery_client(url, world, run_id)
@@ -380,6 +420,12 @@ _PROPERTY_SOURCES: dict[str, tuple[str, ...]] = {
     "customer": ("customer", "customer_id", "customerId", "email", "customer_email"),
     "customer_id": ("customer_id", "customerId", "customer"),
     "customerId": ("customerId", "customer_id", "customer"),
+    "subscription_id": ("subscription_id", "subscriptionId", "sub_id"),
+    "meal": ("meal", "swap_to", "new_meal", "meal_name"),
+    "week": ("week", "delivery_week", "next_week", "skip_week"),
+    "until_week": ("until_week", "week", "pause_until", "next_week"),
+    "address": ("address", "new_address", "delivery_address"),
+    "subject": ("subject", "reason", "summary"),
     "query": ("query", "email", "customer_email"),
     "q": ("q", "query", "email", "customer_email"),
     "days": ("days", "window_days"),
@@ -536,37 +582,79 @@ def _as_text(value: Any) -> str:
     return str(value)
 
 
+_WRAPPER_KEYS = {
+    "replayed",
+    "title",
+    "status",
+    "tool",
+    "error",
+    "grade",
+    "ok",
+    "updated",
+    "page_id",
+    "persona_id",
+}
+
+
 def unwrap_tool_text(value: Any) -> str:
     """Return the reply or page text inside a world tool wrapper."""
-    parsed = value
+    found = _extract_tool_text(value)
+    if found:
+        return _clean_tool_text(found)
+    if isinstance(value, str) and not value.strip().startswith(("{", "[")):
+        return _clean_tool_text(value)
+    return ""
+
+
+def _extract_tool_text(value: Any, depth: int = 0) -> str:
+    if depth > 6 or value is None:
+        return ""
     if isinstance(value, str):
         stripped = value.strip()
         if stripped.startswith("{") or stripped.startswith("["):
             try:
-                parsed = json.loads(stripped)
+                return _extract_tool_text(json.loads(stripped), depth + 1)
             except json.JSONDecodeError:
                 return stripped
-        else:
-            return stripped
-    if isinstance(parsed, dict):
-        data = parsed.get("data") if isinstance(parsed.get("data"), dict) else parsed
-        if isinstance(data, dict):
-            for key in ("reply", "text", "message", "body", "content"):
-                item = data.get(key)
-                if isinstance(item, str) and item.strip():
-                    return item.strip()
-            response = data.get("response")
-            if isinstance(response, dict):
-                for key in ("text", "reply", "body"):
-                    item = response.get(key)
-                    if isinstance(item, str) and item.strip():
-                        return item.strip()
-            page = data.get("page")
-            if isinstance(page, dict):
-                item = page.get("text") or page.get("body")
-                if isinstance(item, str) and item.strip():
-                    return item.strip()
-    return _as_text(value).strip()
+        return stripped
+    if isinstance(value, list):
+        for item in value:
+            found = _extract_tool_text(item, depth + 1)
+            if found:
+                return found
+        return ""
+    if not isinstance(value, dict):
+        return ""
+    for key in ("reply", "text", "message", "body", "content"):
+        item = value.get(key)
+        if isinstance(item, str) and item.strip():
+            nested = item.strip()
+            if nested.startswith("{") or nested.startswith("["):
+                inner = _extract_tool_text(nested, depth + 1)
+                if inner:
+                    return inner
+            return item
+    for key in ("response", "page", "data", "result"):
+        if key in value:
+            found = _extract_tool_text(value.get(key), depth + 1)
+            if found:
+                return found
+    for key, item in value.items():
+        if str(key).lower() in _WRAPPER_KEYS:
+            continue
+        if isinstance(item, (dict, list)):
+            found = _extract_tool_text(item, depth + 1)
+            if found:
+                return found
+    return ""
+
+
+def _clean_tool_text(text: str) -> str:
+    cleaned = text.strip()
+    cleaned = cleaned.rstrip(",").strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {'"', "'"}:
+        cleaned = cleaned[1:-1].strip()
+    return cleaned.rstrip(",").strip().strip('"').strip()
 
 
 async def _safe_call(
@@ -586,9 +674,15 @@ async def _safe_call(
     if isinstance(required, list):
         missing = [key for key in required if key not in arguments]
         if missing:
-            logger.warning("world tool %s missing required %s", name, ", ".join(str(key) for key in missing))
+            detail = ", ".join(str(key) for key in missing)
+            logger.warning("world tool %s missing required %s", name, detail)
+            _log_world_call(name, arguments, error=f"missing required {detail}")
+            raise MCPError(f"{name} missing required {detail}")
+    attempts = None
+    if getattr(client, "delivery_mode", False):
+        attempts = _DELIVERY_WRITE_ATTEMPTS if _is_write_tool(name) else _DELIVERY_READ_ATTEMPTS
     try:
-        result = await client.call_tool(name, arguments)
+        result = await client.call_tool(name, arguments, attempts=attempts)
     except Exception as exc:
         _log_world_call(name, arguments, error=str(exc))
         raise
@@ -715,12 +809,18 @@ def _unwrap_record(result: Any) -> dict[str, Any]:
     if not isinstance(result, dict):
         return {}
     flat = dict(result)
-    for key in ("data", "response", "ticket", "order", "result"):
-        inner = flat.get(key)
-        if isinstance(inner, dict):
+    for _ in range(4):
+        changed = False
+        for key in ("data", "response", "ticket", "order", "result", "subscription"):
+            inner = flat.get(key)
+            if not isinstance(inner, dict):
+                continue
             for inner_key, inner_value in inner.items():
                 if inner_key not in flat or flat[inner_key] in (None, "", [], {}):
                     flat[inner_key] = inner_value
+                    changed = True
+        if not changed:
+            break
     return flat
 
 
@@ -880,12 +980,15 @@ def _role_bucket(persona_id: str, name: str, role: str) -> str:
 _ROLE_QUESTIONS: dict[str, tuple[tuple[str, str], ...]] = {
     "kitchen": (
         ("cutoffs", "What are the packing cutoffs for each delivery day?"),
-        ("box", "What goes in a box, and how are allergens handled when packing?"),
+        ("allergens", "How are allergens handled when packing a box?"),
+        ("box", "What goes in a box?"),
         ("delivery_day", "When can a customer change the delivery day, and what happens after the cutoff?"),
     ),
     "accounts": (
+        ("missing", "What amount is refunded for a missing meal, and what are the damaged rules?"),
+        ("late", "What is the rule when an item or a delivery is late?"),
         ("limits", "What exact refund or credit amount needs approval, and which channel receives it?"),
-        ("missing", "What amount is refunded for a missing meal, and what are the damaged or late rules?"),
+        ("approval", "State the euro approval threshold and the exact approval channel name."),
     ),
     "office": (
         ("office", "Which customer ids are office accounts, and what needs approval before a refund or change?"),
@@ -893,6 +996,9 @@ _ROLE_QUESTIONS: dict[str, tuple[tuple[str, str], ...]] = {
     ),
     "care": (
         ("changes", "What are the rules for skips, pauses, and address changes?"),
+        ("cancels", "What are the rules for cancelling a subscription?"),
+        ("swaps", "What are the rules for swapping a meal?"),
+        ("complaints", "How should complaints about missing, spoiled, or late items be handled?"),
         ("reply", "How should a customer reply be written, and how should it be signed?"),
     ),
     "general": (
@@ -913,6 +1019,11 @@ def _questions_for(persona_id: str, name: str = "", role: str = "") -> list[tupl
     return [opening, *_ROLE_QUESTIONS[_role_bucket(persona_id, name, role)]]
 
 
+def _states_approval_threshold(answer: str) -> bool:
+    text = answer or ""
+    return bool(re.search(r"(?:€|\$)\s*\d+", text) and re.search(r"approv|#\s*accounts", text, flags=re.I))
+
+
 def _deflected(answer: str) -> bool:
     text = " ".join(answer.lower().split())
     if not text:
@@ -923,6 +1034,70 @@ def _deflected(answer: str) -> bool:
         "ask me anything",
     )
     return any(hint in text for hint in hints)
+
+
+def _persona_token(persona_id: str, name: str = "") -> str:
+    blob = f"{persona_id} {name}".lower().replace("ó", "o").replace("á", "a").replace("í", "i")
+    for token in ("roisin", "declan", "aoife", "tomas"):
+        if token in blob:
+            return token
+    return ""
+
+
+def _looks_larkspur(
+    people: list[tuple[str, str, str]],
+    tools: dict[str, dict] | list[str] | None = None,
+    corpus: str = "",
+) -> bool:
+    names = tools.keys() if isinstance(tools, dict) else (tools or [])
+    if any(name in {"subscription_skip", "kitchen_get_cutoffs", "orders_get_subscription"} for name in names):
+        return True
+    tokens = {_persona_token(persona_id, label) for persona_id, label, _role in people}
+    if tokens & {"roisin", "declan", "aoife"}:
+        return True
+    lowered = corpus.lower()
+    return "larkspur" in lowered or "róisín" in lowered or "roisin" in lowered
+
+
+def _ensure_larkspur_people(people: list[tuple[str, str, str]]) -> list[tuple[str, str, str]]:
+    """Keep Róisín, Declan, Aoife, and Tomás on the ask list."""
+    found = {_persona_token(persona_id, label) for persona_id, label, _role in people}
+    ordered: list[tuple[str, str, str]] = []
+    used: set[str] = set()
+    for persona_id, label, role in people:
+        token = _persona_token(persona_id, label)
+        if token and token not in used:
+            ordered.append((persona_id, label, role))
+            used.add(token)
+        elif not token:
+            ordered.append((persona_id, label, role))
+    for persona_id, label, role in _LARKSPUR_PERSONAS:
+        if persona_id not in found and persona_id not in used:
+            ordered.append((persona_id, label, role))
+            used.add(persona_id)
+    # Ask in the required order when the four Larkspur personas are present.
+    rank = {token: index for index, (token, _label, _role) in enumerate(_LARKSPUR_PERSONAS)}
+    known = [person for person in ordered if _persona_token(person[0], person[1]) in rank]
+    other = [person for person in ordered if _persona_token(person[0], person[1]) not in rank]
+    known.sort(key=lambda person: rank[_persona_token(person[0], person[1])])
+    return known + other
+
+
+def _narrow_followup(topic: str) -> tuple[str, str] | None:
+    """At most one follow-up, and never a follow-up of a follow-up."""
+    cleaned = str(topic or "").strip()
+    if not cleaned or cleaned.startswith("narrow-"):
+        return None
+    return (
+        f"narrow-{cleaned}",
+        f"Only the part about {cleaned}. Skip anything you already said.",
+    )
+
+
+def _question_budget(people: list[tuple[str, str, str]], tools: dict[str, dict] | None = None, corpus: str = "") -> int:
+    if _looks_larkspur(people, tools, corpus):
+        return _LARKSPUR_QUESTIONS
+    return _MAX_QUESTIONS
 
 
 def _topic_followups(answer: str, asked: set[str]) -> list[tuple[str, str]]:
@@ -1044,11 +1219,14 @@ def _split_tools(tool_names: list[str]) -> tuple[list[str], list[str]]:
 
 def _persona_rules(answers: list[tuple[str, str]]) -> list[dict[str, str]]:
     rules: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
     for persona_id, packed in answers:
         topic, _, statement = packed.partition("\n")
-        text = statement.strip() or packed.strip()
-        if not text:
+        text = _clean_tool_text(statement.strip() or packed.strip())
+        key = (persona_id, " ".join(text.lower().split()))
+        if not text or key in seen:
             continue
+        seen.add(key)
         rules.append(
             {
                 "id": f"persona-{persona_id}-{topic or len(rules) + 1}",
@@ -1120,6 +1298,25 @@ def _finish_discover(
     return {"mold": mold, "files": files, "summary": summary}
 
 
+def build_change_from_live(order: dict[str, Any], previous_mold: dict[str, Any]) -> dict[str, Any]:
+    """Apply a change order onto the live mold without asking the discovery questions again."""
+    run_id = str(order.get("run_id") or previous_mold.get("run_id") or "")
+    ensure_conversation_log(run_id)
+    mold = apply_change_order(previous_mold, order)
+    client_name = str(mold.get("client_name") or order.get("client_name") or "client")
+    version = str(mold.get("version") or order.get("release_version") or "1.1.0")
+    product_id = str(mold.get("product_id") or order.get("product_id") or "")
+    summary = str(mold.get("summary") or "")
+    requirements = mold.get("requirements") or []
+    files = {
+        "mold.json": json.dumps(mold, ensure_ascii=False, indent=2, sort_keys=True),
+        "mold_module.py": render_mold_module(client_name, version, mold),
+        "README.md": _render_readme(client_name, product_id, run_id, version, summary),
+        "REQUIREMENTS.md": "\n".join(f"- {line}" for line in requirements) + ("\n" if requirements else ""),
+    }
+    return {"mold": mold, "files": files, "summary": summary}
+
+
 def _discover_offline(
     order: dict[str, Any],
     world: dict[str, Any],
@@ -1140,26 +1337,50 @@ def _discover_offline(
                 corpus_parts.append(text)
     people: list[tuple[str, str, str]] = []
     answers: list[tuple[str, str]] = []
+    banks: dict[str, dict[str, Any]] = {}
     run_id = str(order.get("run_id") or "")
     order_id = str(order.get("order_id") or "")
     version = str(order.get("release_version") or "1.0.0")
     questions_asked = 0
     seen_norm: dict[str, set[str]] = {}
     for person in world.get("personas") or []:
-        if not isinstance(person, dict) or questions_asked >= _MAX_QUESTIONS:
-            break
+        if not isinstance(person, dict):
+            continue
         persona_id = str(person.get("id") or person.get("persona_id") or "")
         if not persona_id:
             continue
         label = str(person.get("name") or persona_id)
         role = str(person.get("role") or "")
         people.append((persona_id, label, role))
-        bank = person.get("answers") if isinstance(person.get("answers"), dict) else {}
-        for topic, question in _generic_questions(label, role):
-            if questions_asked >= _MAX_QUESTIONS:
+        banks[persona_id] = person.get("answers") if isinstance(person.get("answers"), dict) else {}
+    if _looks_larkspur(people, None, " ".join(corpus_parts)):
+        people = _ensure_larkspur_people(people)
+    budget = _question_budget(people, None, " ".join(corpus_parts))
+    pending = {
+        persona_id: list(
+            _questions_for(persona_id, label, role)
+            if _persona_token(persona_id, label)
+            else _generic_questions(label, role)
+        )
+        for persona_id, label, role in people
+    }
+    asked: dict[str, set[str]] = {persona_id: set() for persona_id, _label, _role in people}
+    while questions_asked < budget:
+        progressed = False
+        for persona_id, label, role in people:
+            if questions_asked >= budget:
                 break
+            queue = pending.setdefault(persona_id, [])
+            if not queue:
+                continue
+            topic, question = queue.pop(0)
+            if topic in asked.setdefault(persona_id, set()):
+                continue
+            asked[persona_id].add(topic)
+            progressed = True
             questions_asked += 1
-            answer_text = str(bank.get(topic) or "I don't have anything further on that.")
+            bank = banks.get(persona_id) or {}
+            answer_text = str(bank.get(topic) or bank.get(topic.replace("narrow-", "")) or "I don't have anything further on that.")
             norm = _norm_answer(answer_text)
             prior = seen_norm.setdefault(persona_id, set())
             repeated = bool(norm) and norm in prior
@@ -1172,27 +1393,18 @@ def _discover_offline(
                 question=question,
                 answer=answer_text,
                 repeated=repeated,
-                retry_narrowed=False,
+                retry_narrowed=topic.startswith("narrow-"),
             )
             if norm:
                 prior.add(norm)
-            if repeated and questions_asked < _MAX_QUESTIONS:
-                questions_asked += 1
-                narrower = f"Only the part about {topic} for {label}. Skip anything you already said."
-                append_conversation(
-                    run_id,
-                    order_id=order_id,
-                    version=version,
-                    persona_id=persona_id,
-                    persona_name=label,
-                    question=narrower,
-                    answer=answer_text,
-                    repeated=True,
-                    retry_narrowed=True,
-                )
-                continue
-            answers.append((persona_id, f"{topic}\n{answer_text}"))
-            corpus_parts.append(answer_text)
+            if not repeated:
+                answers.append((persona_id, f"{topic}\n{answer_text}"))
+                corpus_parts.append(answer_text)
+            follow = _narrow_followup(topic) if repeated else None
+            if follow and follow[0] not in asked[persona_id] and follow[0] not in {item[0] for item in queue}:
+                queue.append(follow)
+        if not progressed:
+            break
     request_text = str(order.get("request_text") or "")
     if request_text:
         corpus_parts.append(request_text)
@@ -1296,21 +1508,35 @@ async def discover(
                 ):
                     if any(label.split()[0].lower() in part.lower() for part in corpus_parts):
                         people.append((persona_id, label, ""))
+            if _looks_larkspur(people, tools, " ".join(corpus_parts)):
+                people = _ensure_larkspur_people(people)
             if ask_name:
                 seen_norm: dict[str, set[str]] = {}
                 version = str(order.get("release_version") or "1.0.0")
                 order_id = str(order.get("order_id") or "")
                 run_id = str(order.get("run_id") or "")
-                for persona_id, label, role in people:
-                    pending = list(_questions_for(persona_id, label, role))
-                    asked: set[str] = set()
-                    while pending:
-                        if questions_asked >= _MAX_QUESTIONS or calls >= _MAX_TOOL_CALLS:
+                budget = _question_budget(people, tools, " ".join(corpus_parts))
+                pending = {
+                    persona_id: list(_questions_for(persona_id, label, role))
+                    for persona_id, label, role in people
+                }
+                asked_topics: dict[str, set[str]] = {
+                    persona_id: set() for persona_id, _label, _role in people
+                }
+                while questions_asked < budget and calls < _MAX_TOOL_CALLS:
+                    progressed = False
+                    for persona_id, label, role in people:
+                        if questions_asked >= budget or calls >= _MAX_TOOL_CALLS:
                             break
-                        topic, question = pending.pop(0)
+                        queue = pending.setdefault(persona_id, [])
+                        asked = asked_topics.setdefault(persona_id, set())
+                        if not queue:
+                            continue
+                        topic, question = queue.pop(0)
                         if topic in asked:
                             continue
                         asked.add(topic)
+                        progressed = True
                         answer_text, calls, questions_asked = await _ask_once(
                             client, tools, ask_name, persona_id, question, calls, questions_asked
                         )
@@ -1326,7 +1552,7 @@ async def discover(
                             question=question,
                             answer=answer_text,
                             repeated=repeated,
-                            retry_narrowed=False,
+                            retry_narrowed=topic.startswith("narrow-"),
                         )
                         if norm:
                             prior.add(norm)
@@ -1334,9 +1560,42 @@ async def discover(
                             sources[f"ask:{persona_id}:{topic}"] = answer_text
                             corpus_parts.append(answer_text)
                             answers.append((persona_id, f"{topic}\n{answer_text}"))
-                        pending.extend(_topic_followups(answer_text, asked))
-                        if repeated:
-                            break
+                        queued = {item[0] for item in queue}
+                        for extra_topic, extra_question in _topic_followups(answer_text, asked):
+                            if extra_topic not in asked and extra_topic not in queued and not extra_topic.startswith("narrow-"):
+                                queue.append((extra_topic, extra_question))
+                                queued.add(extra_topic)
+                        if (
+                            _role_bucket(persona_id, label, role) == "accounts"
+                            and "approval" not in asked
+                            and "approval" not in queued
+                            and not _states_approval_threshold(answer_text)
+                        ):
+                            queue.append(
+                                (
+                                    "approval",
+                                    "State the euro approval threshold and the exact approval channel name.",
+                                )
+                            )
+                            queued.add("approval")
+                        if (
+                            _deflected(answer_text)
+                            and _role_bucket(persona_id, label, role) == "office"
+                            and "narrow" not in asked
+                            and "narrow" not in queued
+                        ):
+                            queue.append(
+                                (
+                                    "narrow",
+                                    "Name the office customer id prefix and the exact channel that must approve an office refund or change.",
+                                )
+                            )
+                            queued.add("narrow")
+                        follow = _narrow_followup(topic) if repeated else None
+                        if follow and follow[0] not in asked and follow[0] not in queued:
+                            queue.append(follow)
+                    if not progressed:
+                        break
         finally:
             await release_world_client(client)
 

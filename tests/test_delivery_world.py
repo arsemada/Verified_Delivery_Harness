@@ -1,4 +1,4 @@
-"""Runtime delivery reuses the working world token and fails over quickly."""
+"""Runtime delivery opens app_token and fails over quickly."""
 
 from __future__ import annotations
 
@@ -39,19 +39,20 @@ class _FakeClient:
 def _reset() -> None:
     discovery_and_policy._WORKING_WORLD_TOKEN.clear()
     discovery_and_policy._RUN_WORLD.clear()
+    discovery_and_policy._RUN_DELIVERY.clear()
     discovery_and_policy._LIST_TOOLS.clear()
     _FakeClient.tokens_seen = []
     _FakeClient.timeouts = []
     _FakeClient.retries = []
 
 
-def test_delivery_reuses_factory_token_and_cached_tools(monkeypatch) -> None:
+def test_delivery_opens_app_token_instead_of_the_build_session(monkeypatch) -> None:
     _reset()
     monkeypatch.setattr(discovery_and_policy, "AsyncMCPClient", _FakeClient)
     world = {
         "mcp_url": "https://example.test/api/mcp",
         "factory_token": "factory-works",
-        "app_token": "app-hangs",
+        "app_token": "app-works",
     }
     build = asyncio.run(
         discovery_and_policy.open_world_client(world["mcp_url"], world, run_id="run-live")
@@ -65,10 +66,9 @@ def test_delivery_reuses_factory_token_and_cached_tools(monkeypatch) -> None:
         )
     )
 
-    assert delivered is build
-    assert delivered.bearer_token == "factory-works"
-    assert discovery_and_policy.cached_run_tools("run-live") == tools
-    assert _FakeClient.tokens_seen == ["factory-works"]
+    assert delivered is not build
+    assert delivered.bearer_token == "app-works"
+    assert _FakeClient.tokens_seen == ["factory-works", "app-works"]
 
 
 def test_delivery_fails_over_once_when_preferred_token_hangs(monkeypatch, caplog) -> None:
@@ -79,13 +79,6 @@ def test_delivery_fails_over_once_when_preferred_token_hangs(monkeypatch, caplog
         "factory_token": "factory-works",
         "app_token": "app-hangs",
     }
-    discovery_and_policy._RUN_WORLD["run-live"] = {
-        "url": world["mcp_url"],
-        "token": "app-hangs",
-        "token_name": "app_token",
-        "client": None,
-        "tools": {},
-    }
     caplog.set_level(logging.INFO, logger="src.discovery_and_policy")
 
     client = asyncio.run(
@@ -95,8 +88,9 @@ def test_delivery_fails_over_once_when_preferred_token_hangs(monkeypatch, caplog
     )
 
     assert client.bearer_token == "factory-works"
-    assert client.timeout == 15.0
-    assert client.retry_transient is False
+    assert client.timeout == 12.0
+    assert client.retry_transient is True
+    assert client.max_attempts == 2
     assert _FakeClient.tokens_seen == ["app-hangs", "factory-works"]
     assert all(timeout == 15.0 for timeout in _FakeClient.timeouts)
     assert all(retry is False for retry in _FakeClient.retries)
