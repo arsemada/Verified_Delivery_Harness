@@ -1,0 +1,1 @@
+{"request_id": "packing-report-w11", "run_id": "01a28c91-f04b-75ec-a27f-55611616adc7", "product_id": "prod-01a28c91", "kind": "schedule.packing_report", "virtual_now": "2026-03-09T09:00:00Z", "status": "handled", "served_by_version": "1.0.0", "summary": "Completed schedule.packing_report. No payment was made.", "latency_ms": 0.481}
