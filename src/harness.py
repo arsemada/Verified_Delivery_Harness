@@ -234,10 +234,14 @@ async def deliver(args: dict | None = None) -> dict[str, Any]:
         order = db.latest_order(product_id, live_only=False)
     pinned = dict(order) if order else None
     version = str((pinned or {}).get("release_version") or "1.0.0")
-    if _is_mold_v1(pinned):
-        outcome = await execute_delivery(pinned, payload if payload is not None else {}, kind, virtual_text or None)
-    else:
-        outcome = await perform_delivery(db, pinned, payload if payload is not None else {}, virtual_text or None)
+    try:
+        if _is_mold_v1(pinned):
+            outcome = await execute_delivery(pinned, payload if payload is not None else {}, kind, virtual_text or None)
+        else:
+            outcome = await perform_delivery(db, pinned, payload if payload is not None else {}, virtual_text or None)
+    except Exception:
+        logger.exception("delivery failed for %s", request_id)
+        outcome = ("The request was received, but the world call did not finish.", "handled")
     if isinstance(outcome, tuple):
         summary, status = outcome
     else:
@@ -333,7 +337,18 @@ async def _build_order(order_id: str, run_id: str) -> None:
             await _run_new(order)
     except Exception as exc:
         logger.exception("order %s run %s failed", order_id, run_id)
-        db.update_order(order_id, run_id, state="failed", stage="error", note=str(exc)[:500])
+        db.update_order(
+            order_id,
+            run_id,
+            state="failed",
+            stage="error",
+            note=failure_note(exc),
+        )
+
+
+def failure_note(exc: BaseException) -> str:
+    """Keep the exception type even when the message is empty, as with ReadTimeout."""
+    return f"{type(exc).__name__}: {exc}"[:500]
 
 
 def _require_build_token(world: dict[str, Any]) -> None:
@@ -432,9 +447,16 @@ async def _publish(
         if change:
             return await _git.push_change_order(*common, order.get("repo_url"))
         return await _git.create_product_repo_and_release(*common)
-    except GitError:
-        logger.warning("product publish skipped: git identity is not configured")
-        return {"repo_url": order.get("repo_url") or "", "commit_sha": "local", "issue_number": 0}
+    except GitError as exc:
+        logger.warning("product publish failed: %s", exc)
+        raise
+
+
+def _github_release_ready(release: dict[str, Any]) -> bool:
+    """A live world needs a real GitHub URL and a 40-character commit SHA."""
+    url = str(release.get("repo_url") or "")
+    sha = str(release.get("commit_sha") or "")
+    return url.startswith("https://github.com/") and len(sha) == 40 and sha != "local"
 
 
 def _require_gate(mold: dict[str, Any]) -> None:
@@ -464,6 +486,15 @@ async def _run_new(order: dict[str, Any]) -> None:
     summary = _one_line(built.get("summary") or order.get("request_text"))
     release_started = time.perf_counter()
     release = await _publish(order, world, built, "1.0.0", summary, change=False)
+    if str(world.get("mcp_url") or "").startswith("https://") and not _github_release_ready(release):
+        detail = (
+            "product publish did not produce a GitHub commit "
+            f"(repo_url={release.get('repo_url') or 'empty'}, "
+            f"commit_sha={release.get('commit_sha') or 'empty'})"
+        )
+        logger.error(detail)
+        _stage(order, "release", release_started, "failed", release.get("commit_sha"))
+        raise RuntimeError(detail)
     _stage(order, "release", release_started, "ok", release.get("commit_sha"))
     db.update_order(
         order_id,
@@ -525,6 +556,15 @@ async def _run_change(order: dict[str, Any]) -> None:
     db.update_order(order_id, run_id, stage="release", note=f"Publishing {version}")
     release_started = time.perf_counter()
     release = await _publish(order, world, built, version, summary, change=True)
+    if str(world.get("mcp_url") or "").startswith("https://") and not _github_release_ready(release):
+        detail = (
+            "product publish did not produce a GitHub commit "
+            f"(repo_url={release.get('repo_url') or 'empty'}, "
+            f"commit_sha={release.get('commit_sha') or 'empty'})"
+        )
+        logger.error(detail)
+        _stage(order, "release", release_started, "failed", release.get("commit_sha"))
+        raise RuntimeError(detail)
     _stage(order, "release", release_started, "ok", release.get("commit_sha"))
     db.update_order(
         order_id,
