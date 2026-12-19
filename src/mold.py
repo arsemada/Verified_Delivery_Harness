@@ -121,8 +121,18 @@ def extract_thresholds(text: str) -> dict[str, Any]:
     if windows:
         extracted["window_days"] = int(windows[-1].group(1))
     cutoff = re.search(r"\b(\d{1,3})\s+hours?\b", blob, flags=re.I)
-    if cutoff:
+    if cutoff and "out of date" not in blob.lower():
         extracted["change_cutoff_hours"] = int(cutoff.group(1))
+    packing = _packing_cutoffs(blob)
+    if packing:
+        extracted["packing_cutoffs"] = packing
+        extracted.pop("change_cutoff_hours", None)
+    spoiled = _spoiled_action(blob)
+    if spoiled:
+        extracted["spoiled_action"] = spoiled
+    missing_limit = _missing_approval(blob)
+    if missing_limit is not None:
+        extracted["missing_approval_above"] = missing_limit
     office = re.search(
         r"office-[^\n]{0,120}#([A-Za-z0-9][A-Za-z0-9_-]{1,48})",
         blob,
@@ -137,15 +147,159 @@ def extract_thresholds(text: str) -> dict[str, Any]:
         window = blob[start:match.end() + 40].lower()
         if "approv" in window or "channel" in window:
             approval_channels.append(match.group(1))
-    if "accounts" in approval_channels:
+    general_channels = [name for name in approval_channels if name != extracted.get("office_approval_channel")]
+    if "accounts" in general_channels:
         extracted["approval_channel"] = "accounts"
-    elif approval_channels:
-        extracted["approval_channel"] = approval_channels[-1]
-    else:
+    elif general_channels:
+        extracted["approval_channel"] = general_channels[-1]
+    elif not extracted.get("office_approval_channel"):
         channels = list(re.finditer(r"#([A-Za-z0-9][A-Za-z0-9_-]{1,48})", blob))
         if channels:
             extracted["approval_channel"] = channels[-1].group(1)
     return extracted
+
+
+def _packing_cutoffs(text: str) -> dict[str, Any] | None:
+    """Weekday packing cutoffs stated by the kitchen, which override a stale hour window."""
+    found = re.findall(
+        r"(Tuesday|Thursday|Saturday)\s+boxes(?:\s+close)?\s+(Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday)\s+(\d{1,2}:\d{2})",
+        text or "",
+        flags=re.I,
+    )
+    if len(found) < 3:
+        return None
+    cutoffs = {
+        delivery.lower(): f"{closes.lower()} {when}"
+        for delivery, closes, when in found
+    }
+    zone = "Europe/Dublin" if re.search(r"irish time|europe/dublin", text or "", flags=re.I) else ""
+    after = "following_week" if re.search(r"following week|next week", text or "", flags=re.I) else ""
+    return {"timezone": zone, "cutoffs": cutoffs, "after_cutoff": after}
+
+
+def _spoiled_action(text: str) -> str:
+    """Spoiled meals default to store credit. A later refund instruction wins."""
+    blob = text or ""
+    if not re.search(r"spoil", blob, flags=re.I):
+        return ""
+    refund = list(re.finditer(r"spoil[^\n]{0,120}refund|refund[^\n]{0,80}spoil", blob, flags=re.I))
+    credit = list(re.finditer(r"spoil[^\n]{0,120}(?:store\s+)?credit|credit[^\n]{0,80}spoil", blob, flags=re.I))
+    if refund and (not credit or refund[-1].start() >= credit[-1].start()):
+        return "refund"
+    if credit or re.search(r"store credit", blob, flags=re.I):
+        return "store_credit"
+    return ""
+
+
+def _missing_approval(text: str) -> float | None:
+    match = re.search(
+        r"missing[^\n]{0,80}(?:€|\$)\s*(\d+(?:\.\d+)?)|(?:€|\$)\s*(\d+(?:\.\d+)?)[^\n]{0,80}missing",
+        text or "",
+        flags=re.I,
+    )
+    if not match:
+        return None
+    raw = match.group(1) or match.group(2)
+    return float(raw)
+
+
+_DAY_NAME = {
+    "tue": "tuesday",
+    "tuesday": "tuesday",
+    "thu": "thursday",
+    "thursday": "thursday",
+    "sat": "saturday",
+    "saturday": "saturday",
+    "sun": "sunday",
+    "sunday": "sunday",
+    "mon": "monday",
+    "monday": "monday",
+    "wed": "wednesday",
+    "wednesday": "wednesday",
+    "fri": "friday",
+    "friday": "friday",
+}
+
+
+def parse_change_overrides(text: str, extracted: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Read explicit overrides from a change-order sentence onto the live extracted block."""
+    current = dict(extracted or {})
+    blob = text or ""
+    found = extract_thresholds(blob)
+    updates: dict[str, Any] = {}
+    if found.get("approval_above") is not None and not _missing_approval(blob):
+        updates["approval_above"] = found["approval_above"]
+    missing_limit = _missing_approval(blob)
+    if missing_limit is not None:
+        updates["missing_approval_above"] = missing_limit
+        updates["approval_above"] = missing_limit
+    if found.get("approval_channel"):
+        updates["approval_channel"] = found["approval_channel"]
+    channel = re.search(r"#([A-Za-z0-9][A-Za-z0-9_-]{1,48})", blob)
+    if channel and "approv" in blob.lower():
+        name = channel.group(1)
+        if name != current.get("office_approval_channel"):
+            updates["approval_channel"] = name
+    spoiled = _spoiled_action(blob)
+    if spoiled:
+        updates["spoiled_action"] = spoiled
+    cutoff = re.search(
+        r"(Tuesday|Thursday|Saturday)(?:'s)?(?:\s+packing)?\s+cutoff\s+moves\s+to\s+"
+        r"(Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday)\s+(\d{1,2}:\d{2})",
+        blob,
+        flags=re.I,
+    )
+    if cutoff:
+        packing = dict(current.get("packing_cutoffs") or {})
+        days = dict(packing.get("cutoffs") or {})
+        delivery = _DAY_NAME.get(cutoff.group(1).lower(), cutoff.group(1).lower())
+        closes = _DAY_NAME.get(cutoff.group(2).lower(), cutoff.group(2).lower())
+        days[delivery] = f"{closes} {cutoff.group(3)}"
+        packing["cutoffs"] = days
+        packing.setdefault("timezone", current.get("packing_cutoffs", {}).get("timezone") or "Europe/Dublin")
+        packing.setdefault("after_cutoff", current.get("packing_cutoffs", {}).get("after_cutoff") or "following_week")
+        updates["packing_cutoffs"] = packing
+    return updates
+
+
+def apply_change_order(previous: dict[str, Any], order: dict[str, Any]) -> dict[str, Any]:
+    """Copy the live mold and apply the change-order text. Discovery is not re-run."""
+    mold = json.loads(json.dumps(previous))
+    version = str(order.get("release_version") or "1.1.0")
+    request_text = str(order.get("request_text") or "")
+    extracted = dict(mold.get("extracted") or {})
+    updates = parse_change_overrides(request_text, extracted)
+    extracted.update(updates)
+    mold["extracted"] = extracted
+    mold["previous_version"] = str(previous.get("version") or "")
+    mold["version"] = version
+    mold["schema_version"] = SCHEMA_VERSION
+    mold["run_id"] = str(order.get("run_id") or mold.get("run_id") or "")
+    mold["product_id"] = str(order.get("product_id") or mold.get("product_id") or "")
+    mold["request_text"] = request_text
+    mold["summary"] = " ".join(request_text.split())[:180] or str(mold.get("summary") or "policy change")
+    mold["conversation_log"] = conversation_path(str(mold.get("run_id") or ""))
+    mold["created_at"] = utc_now()
+    rules = [rule for rule in (mold.get("rules") or []) if isinstance(rule, dict)]
+    statement = " ".join(request_text.split())
+    if statement:
+        rules.append(
+            _rule(
+                f"policy-change-{version}",
+                "change",
+                statement[:500],
+                "policy:change-order",
+                "stated in the change order",
+            )
+        )
+    extracted_rules, defaults = _with_defaults(
+        [rule for rule in rules if rule.get("source") != "default"],
+        extracted,
+    )
+    mold["rules"] = extracted_rules
+    mold["defaults"] = defaults
+    mold["requirements"] = [f"{rule['id']}: {rule['statement']}" for rule in mold["rules"]]
+    return mold
 
 
 def approval_channel(mold: dict[str, Any]) -> str:
@@ -184,7 +338,14 @@ def _policy_rules(pages: list[tuple[str, str]]) -> list[dict[str, str]]:
         if not chunks and text.strip():
             chunks = [text.strip()]
         for index, chunk in enumerate(chunks, start=1):
+            chunk = chunk.strip().rstrip(",").strip().strip('"').strip()
             if len(chunk) < 12 or chunk[:1] in {'"', "{", "}"} or chunk.endswith(("{", "}")):
+                continue
+            if re.match(
+                r'^(?:replayed|title|status|tool|error|grade|updated|ok|page_id)"?\s*:',
+                chunk,
+                flags=re.I,
+            ):
                 continue
             rules.append(
                 _rule(
