@@ -20,7 +20,9 @@ from src.discovery_and_policy import (
     _cached_tools,
     _find_tool,
     _safe_call,
-    deliver_world_token,
+    cached_run_tools,
+    open_world_client,
+    release_world_client,
 )
 from src.examiner import read_customer_text, refund_effect
 from src.mcp_client import AsyncMCPClient
@@ -71,7 +73,10 @@ async def execute_delivery(
     world = _world_of(order)
     url = str(world.get("mcp_url") or "")
     if url.startswith("https://"):
-        record = await _read_world(url, world, mold, record)
+        try:
+            record = await _read_world(url, world, mold, record, str((order or {}).get("run_id") or ""))
+        except Exception as exc:
+            logger.warning("world read failed: %s", type(exc).__name__)
 
     paid = _paid_dollars(record)
     requested = reading["amount"]
@@ -93,7 +98,11 @@ async def execute_delivery(
             "deferred",
         )
     if url.startswith("https://") and action in {"refund", "credit"} and requested is not None:
-        await _pay(url, world, mold, order or {}, record, action, requested, summary)
+        try:
+            await _pay(url, world, mold, order or {}, record, action, requested, summary)
+        except Exception as exc:
+            logger.warning("world payment failed: %s", type(exc).__name__)
+            return f"{summary} The payment call did not finish.", "deferred"
     return summary, "handled" if action != "reply" else "handled"
 
 
@@ -316,13 +325,14 @@ async def _read_world(
     world: dict[str, Any],
     mold: dict[str, Any],
     record: dict[str, Any],
+    run_id: str = "",
 ) -> dict[str, Any]:
     names = [name for name in (mold.get("read_tools") or []) if isinstance(name, str)][:8]
     if not names:
         return record
-    client = AsyncMCPClient(url, deliver_world_token(world), timeout=25.0)
+    client = await open_world_client(url, world, role="delivery", run_id=run_id)
     try:
-        tools = await _cached_tools(client, url, "app")
+        tools = cached_run_tools(run_id) or await _cached_tools(client, url, "app")
 
         async def _one(name: str) -> Any:
             if name not in tools:
@@ -335,7 +345,7 @@ async def _read_world(
 
         results = await asyncio.gather(*(_one(name) for name in names), return_exceptions=True)
     finally:
-        await client.aclose()
+        await release_world_client(client)
     merged = dict(record)
     for result in results:
         if isinstance(result, dict):
@@ -361,10 +371,11 @@ async def _pay(
     request_id = str(record.get("request_id") or record.get("ticket_id") or "delivery")
     line = str(record.get("line_id") or "L1")
     key = _idempotency_key(order, request_id, action, amount, line)
-    client = AsyncMCPClient(url, deliver_world_token(world), timeout=25.0)
+    run_id = str(order.get("run_id") or "")
+    client = await open_world_client(url, world, role="delivery", run_id=run_id)
     scheduled = False
     try:
-        tools = await _cached_tools(client, url, "app")
+        tools = cached_run_tools(run_id) or await _cached_tools(client, url, "app")
         hint = ("payments_credit", "credit") if action == "credit" else ("payments_refund", "refund")
         name = _find_tool(tools, hint)
         if not name:
@@ -389,7 +400,7 @@ async def _pay(
             scheduled = True
     finally:
         if not scheduled:
-            await client.aclose()
+            await release_world_client(client)
 
 
 def _schedule_status(
@@ -414,7 +425,7 @@ def _schedule_status(
         except Exception:
             logger.warning("status update failed for %s", ticket, exc_info=True)
         finally:
-            await client.aclose()
+            await release_world_client(client)
 
     task = asyncio.create_task(_run())
     _status_tasks.add(task)
