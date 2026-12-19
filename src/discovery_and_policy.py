@@ -11,9 +11,17 @@ import re
 import time
 from typing import Any
 
+import httpx
+
 from src.config import DELIVERIES_DIR, model_name, openai_client, record_model_stage
 from src.mcp_client import AsyncMCPClient, MCPError
-from src.mold import append_conversation, approval_channel, build_mold, render_mold_module
+from src.mold import (
+    append_conversation,
+    approval_channel,
+    build_mold,
+    ensure_conversation_log,
+    render_mold_module,
+)
 from src.policy import Decision, decide, extract_policy, format_reply, prepare_case
 
 logger = logging.getLogger(__name__)
@@ -47,6 +55,12 @@ _MAX_QUESTIONS = 60
 _MAX_FILE_CHARS = 80_000
 _MAX_CORPUS = 150_000
 _LIST_TOOLS: dict[tuple[str, str], list[dict[str, Any]]] = {}
+_WORKING_WORLD_TOKEN: dict[tuple[str, str, str], str] = {}
+_RUN_WORLD: dict[str, dict[str, Any]] = {}
+_FACTORY_INIT_ATTEMPTS = 3
+_FACTORY_INIT_TIMEOUT_S = 15.0
+_FACTORY_INIT_BACKOFF_S = (2.0, 4.0)
+_DELIVERY_INIT_TIMEOUT_S = 15.0
 _ASK_QUESTIONS = (
     "What are the return and refund rules, including the window in days and what gets refunded?",
     "Which cases are exceptions that go to a person, and how should the customer reply be written?",
@@ -88,7 +102,11 @@ def _first_secret(world: dict[str, Any], keys: tuple[str, ...]) -> str | None:
 
 
 def build_world_token(world: dict[str, Any]) -> str | None:
-    """Token for discovery, mark_build_complete, and report_change_live."""
+    """Token for discovery, mark_build_complete, and report_change_live.
+
+    factory_token is the build role. app_token is only a fallback when the
+    world record has no factory_token.
+    """
     return _first_secret(
         world,
         ("factory_token", "app_token", "mcp_token", "token", "bearer_token", "access_token"),
@@ -101,6 +119,194 @@ def deliver_world_token(world: dict[str, Any]) -> str | None:
         world,
         ("app_token", "factory_token", "mcp_token", "token", "bearer_token", "access_token"),
     )
+
+
+def world_token_candidates(world: dict[str, Any]) -> list[tuple[str, str]]:
+    """Non-empty unique world tokens. Either name can hang initialize on a given run."""
+    found: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for name in ("factory_token", "app_token"):
+        value = world.get(name)
+        if not isinstance(value, str):
+            continue
+        token = value.strip()
+        if not token or token in seen:
+            continue
+        seen.add(token)
+        found.append((name, token))
+    return found
+
+
+def _world_token_key(world: dict[str, Any]) -> tuple[str, str, str]:
+    return (
+        str(world.get("mcp_url") or ""),
+        str(world.get("factory_token") or ""),
+        str(world.get("app_token") or ""),
+    )
+
+
+def _factory_token(world: dict[str, Any]) -> str | None:
+    value = world.get("factory_token")
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _token_name(world: dict[str, Any], token: str) -> str:
+    if token and token == str(world.get("factory_token") or "").strip():
+        return "factory_token"
+    if token and token == str(world.get("app_token") or "").strip():
+        return "app_token"
+    return "world_token"
+
+
+def remember_run_world(
+    run_id: str,
+    url: str,
+    world: dict[str, Any],
+    client: AsyncMCPClient,
+    tools: dict[str, dict] | None = None,
+) -> None:
+    """Keep the initialized client and the token that already answered for this run."""
+    if not run_id:
+        return
+    token = str(client.bearer_token or "")
+    client.shared_session = True
+    _RUN_WORLD[run_id] = {
+        "url": url,
+        "token": token,
+        "token_name": _token_name(world, token),
+        "client": client,
+        "tools": tools or {},
+    }
+    _WORKING_WORLD_TOKEN[_world_token_key(world)] = token
+
+
+async def release_world_client(client: AsyncMCPClient | None) -> None:
+    """Close a client unless a run is still reusing that initialized session."""
+    if client is None or getattr(client, "shared_session", False):
+        return
+    await client.aclose()
+
+
+def cached_run_tools(run_id: str) -> dict[str, dict]:
+    session = _RUN_WORLD.get(run_id) or {}
+    tools = session.get("tools")
+    return tools if isinstance(tools, dict) else {}
+
+
+async def _open_delivery_client(url: str, world: dict[str, Any], run_id: str) -> AsyncMCPClient:
+    """Reuse the run's working client. Otherwise probe each token once for 15s."""
+    session = _RUN_WORLD.get(run_id) if run_id else None
+    cached_client = session.get("client") if isinstance(session, dict) else None
+    if isinstance(cached_client, AsyncMCPClient) and session.get("url") == url:
+        return cached_client
+
+    candidates = world_token_candidates(world)
+    preferred = str((session or {}).get("token") or "")
+    if preferred:
+        candidates.sort(key=lambda item: 0 if item[1] == preferred else 1)
+    elif not candidates:
+        fallback = deliver_world_token(world)
+        if fallback:
+            candidates = [("world_token", fallback)]
+    if not candidates:
+        raise MCPError("world has no token")
+
+    last_timeout: Exception | None = None
+    for name, token in candidates:
+        client = AsyncMCPClient(
+            url,
+            token,
+            timeout=_DELIVERY_INIT_TIMEOUT_S,
+            retry_transient=False,
+        )
+        try:
+            await client.ensure_initialized()
+        except httpx.TimeoutException as exc:
+            logger.warning("world initialize timed out token=%s attempt=1/1", name)
+            await client.aclose()
+            last_timeout = exc
+            continue
+        except Exception:
+            await client.aclose()
+            raise
+        logger.info("world initialize succeeded token=%s attempt=1/1", name)
+        client.timeout = _DELIVERY_INIT_TIMEOUT_S
+        client.retry_transient = False
+        await client.aclose()
+        if run_id:
+            remember_run_world(run_id, url, world, client)
+        return client
+    if last_timeout is not None:
+        raise last_timeout
+    raise MCPError("world has no token")
+
+
+async def open_world_client(
+    url: str,
+    world: dict[str, Any],
+    *,
+    role: str = "build",
+    run_id: str = "",
+) -> AsyncMCPClient:
+    """Open a world client for one role.
+
+    Build calls stay on factory_token and retry that token. Runtime deliveries
+    reuse the token that already succeeded for the run, and fall back once.
+    """
+    if role == "delivery":
+        return await _open_delivery_client(url, world, run_id)
+
+    key = _world_token_key(world)
+    cached = _WORKING_WORLD_TOKEN.get(key)
+    if cached:
+        return AsyncMCPClient(url, cached, timeout=60.0)
+
+    factory = _factory_token(world)
+    if factory:
+        name, token = "factory_token", factory
+    else:
+        fallback = build_world_token(world)
+        if not fallback:
+            raise MCPError("world has no token")
+        name, token = "world_token", fallback
+
+    last_timeout: Exception | None = None
+    for attempt in range(1, _FACTORY_INIT_ATTEMPTS + 1):
+        client = AsyncMCPClient(url, token, timeout=_FACTORY_INIT_TIMEOUT_S, retry_transient=False)
+        try:
+            await client.ensure_initialized()
+        except httpx.TimeoutException as exc:
+            logger.warning(
+                "world initialize timed out token=%s attempt=%s/%s",
+                name,
+                attempt,
+                _FACTORY_INIT_ATTEMPTS,
+            )
+            await client.aclose()
+            last_timeout = exc
+            if attempt < _FACTORY_INIT_ATTEMPTS:
+                await asyncio.sleep(_FACTORY_INIT_BACKOFF_S[attempt - 1])
+            continue
+        except Exception:
+            await client.aclose()
+            raise
+        logger.info(
+            "world initialize succeeded token=%s attempt=%s/%s",
+            name,
+            attempt,
+            _FACTORY_INIT_ATTEMPTS,
+        )
+        _WORKING_WORLD_TOKEN[key] = token
+        if run_id:
+            remember_run_world(run_id, url, world, client)
+        client.timeout = 60.0
+        await client.aclose()
+        return client
+    if last_timeout is not None:
+        raise last_timeout
+    raise MCPError("world has no token")
 
 
 def remember_inbound(world: dict[str, Any]) -> dict[str, Any]:
@@ -328,6 +534,39 @@ def _as_text(value: Any) -> str:
     if value is None:
         return ""
     return str(value)
+
+
+def unwrap_tool_text(value: Any) -> str:
+    """Return the reply or page text inside a world tool wrapper."""
+    parsed = value
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.startswith("{") or stripped.startswith("["):
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                return stripped
+        else:
+            return stripped
+    if isinstance(parsed, dict):
+        data = parsed.get("data") if isinstance(parsed.get("data"), dict) else parsed
+        if isinstance(data, dict):
+            for key in ("reply", "text", "message", "body", "content"):
+                item = data.get(key)
+                if isinstance(item, str) and item.strip():
+                    return item.strip()
+            response = data.get("response")
+            if isinstance(response, dict):
+                for key in ("text", "reply", "body"):
+                    item = response.get(key)
+                    if isinstance(item, str) and item.strip():
+                        return item.strip()
+            page = data.get("page")
+            if isinstance(page, dict):
+                item = page.get("text") or page.get("body")
+                if isinstance(item, str) and item.strip():
+                    return item.strip()
+    return _as_text(value).strip()
 
 
 async def _safe_call(
@@ -592,7 +831,7 @@ async def _ask_once(
     except MCPError as exc:
         logger.info("ask_person %s failed: %s", persona_id, exc)
         return "", calls, questions_asked
-    return _as_text(answer)[:_MAX_FILE_CHARS], calls, questions_asked
+    return unwrap_tool_text(answer)[:_MAX_FILE_CHARS], calls, questions_asked
 
 
 def _persona_key(persona_id: str) -> str | None:
@@ -625,9 +864,83 @@ def _norm_answer(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", _answer_reply(text).lower()).strip()
 
 
+def _role_bucket(persona_id: str, name: str, role: str) -> str:
+    blob = f"{persona_id} {name} {role}".lower()
+    if any(word in blob for word in ("kitchen", "declan", "pack")):
+        return "kitchen"
+    if any(word in blob for word in ("office", "tomas", "tomás", "account-manager")):
+        return "office"
+    if any(word in blob for word in ("account", "aoife", "finance", "refund")):
+        return "accounts"
+    if any(word in blob for word in ("care", "roisin", "róisín", "support", "customer")):
+        return "care"
+    return "general"
+
+
+_ROLE_QUESTIONS: dict[str, tuple[tuple[str, str], ...]] = {
+    "kitchen": (
+        ("cutoffs", "What are the packing cutoffs for each delivery day?"),
+        ("box", "What goes in a box, and how are allergens handled when packing?"),
+        ("delivery_day", "When can a customer change the delivery day, and what happens after the cutoff?"),
+    ),
+    "accounts": (
+        ("limits", "What exact refund or credit amount needs approval, and which channel receives it?"),
+        ("missing", "What amount is refunded for a missing meal, and what are the damaged or late rules?"),
+    ),
+    "office": (
+        ("office", "Which customer ids are office accounts, and what needs approval before a refund or change?"),
+        ("escalation", "Which office exceptions must be escalated, and to which channel?"),
+    ),
+    "care": (
+        ("changes", "What are the rules for skips, pauses, and address changes?"),
+        ("reply", "How should a customer reply be written, and how should it be signed?"),
+    ),
+    "general": (
+        ("rules", "What rule decides a normal case, and which exceptions must go to a person?"),
+        ("limits", "What numeric limit or approval threshold applies, and which channel receives the approval?"),
+    ),
+}
+
+
 def _questions_for(persona_id: str, name: str = "", role: str = "") -> list[tuple[str, str]]:
-    """One fact per question. Halden names are not special-cased."""
-    return _generic_questions(name or persona_id, role)
+    """Ask one opening question, then the topics that belong to this role."""
+    who = name or persona_id
+    job = role or "teammate"
+    opening = (
+        "scope",
+        f"What work should this app do for {who} ({job}), and which requests are in scope?"[:500],
+    )
+    return [opening, *_ROLE_QUESTIONS[_role_bucket(persona_id, name, role)]]
+
+
+def _deflected(answer: str) -> bool:
+    text = " ".join(answer.lower().split())
+    if not text:
+        return True
+    hints = (
+        "ask me about",
+        "what would you like to know",
+        "ask me anything",
+    )
+    return any(hint in text for hint in hints)
+
+
+def _topic_followups(answer: str, asked: set[str]) -> list[tuple[str, str]]:
+    text = answer.lower()
+    found: list[tuple[str, str]] = []
+    checks = (
+        ("cutoffs", ("cutoff", "cut-off", "cut off"), "What is the exact packing cutoff time for each delivery day?"),
+        ("allergens", ("allergen",), "How should an allergen request change what is packed?"),
+        ("approval", ("approval", "€", "euro"), "What exact amount needs approval, and in which channel?"),
+        ("office", ("office-", "office customer"), "What must happen before an office- order is refunded or changed?"),
+        ("changes", ("skip", "pause", "address"), "Until when can a customer skip, pause, or change an address?"),
+    )
+    for topic, needles, question in checks:
+        if topic in asked:
+            continue
+        if any(needle in text for needle in needles):
+            found.append((topic, question))
+    return found
 
 
 def _rule_clauses(corpus: str) -> list[str]:
@@ -770,6 +1083,7 @@ def _finish_discover(
     client_name = str(order.get("client_name") or "client")
     product_id = str(order.get("product_id") or "")
     run_id = str(order.get("run_id") or "")
+    ensure_conversation_log(run_id)
     summary = _summary(request_text, client_name)
     read_tools, write_tools = _split_tools(tool_names)
     personas = [
@@ -900,13 +1214,15 @@ async def discover(
     answers: list[tuple[str, str]] = []
     url = str(world.get("mcp_url") or "")
     if url.startswith("https://"):
-        client = AsyncMCPClient(url, build_world_token(world), timeout=25.0)
+        run_id = str(order.get("run_id") or "")
+        client = await open_world_client(url, world, run_id=run_id)
         calls = 0
         questions_asked = 0
         people: list[tuple[str, str, str]] = []
         try:
             tools = await _cached_tools(client, url, "factory")
             tool_names = sorted(tools)
+            remember_run_world(run_id, url, world, client, tools)
             logger.info("world tools: %s", ", ".join(tool_names))
             view_name = _find_tool(tools, ("view",))
             if view_name:
@@ -966,7 +1282,7 @@ async def discover(
                 except MCPError as exc:
                     logger.info("could not read policy %s: %s", page_id, exc)
                     continue
-                page_text = _as_text(page)[:_MAX_FILE_CHARS]
+                page_text = unwrap_tool_text(page)[:_MAX_FILE_CHARS]
                 if page_text.strip():
                     sources[f"policy:{page_id}"] = page_text
                     corpus_parts.append(page_text)
@@ -986,9 +1302,15 @@ async def discover(
                 order_id = str(order.get("order_id") or "")
                 run_id = str(order.get("run_id") or "")
                 for persona_id, label, role in people:
-                    for topic, question in _questions_for(persona_id, label, role):
+                    pending = list(_questions_for(persona_id, label, role))
+                    asked: set[str] = set()
+                    while pending:
                         if questions_asked >= _MAX_QUESTIONS or calls >= _MAX_TOOL_CALLS:
                             break
+                        topic, question = pending.pop(0)
+                        if topic in asked:
+                            continue
+                        asked.add(topic)
                         answer_text, calls, questions_asked = await _ask_once(
                             client, tools, ask_name, persona_id, question, calls, questions_asked
                         )
@@ -1008,37 +1330,15 @@ async def discover(
                         )
                         if norm:
                             prior.add(norm)
-                        if repeated and questions_asked < _MAX_QUESTIONS and calls < _MAX_TOOL_CALLS:
-                            narrower = (
-                                f"Only the part about {topic} for {label or persona_id}. "
-                                "Skip anything you already said."
-                            )[:500]
-                            answer_text, calls, questions_asked = await _ask_once(
-                                client, tools, ask_name, persona_id, narrower, calls, questions_asked
-                            )
-                            norm2 = _norm_answer(answer_text)
-                            repeated_again = bool(norm2) and norm2 in prior
-                            append_conversation(
-                                run_id,
-                                order_id=order_id,
-                                version=version,
-                                persona_id=persona_id,
-                                persona_name=label,
-                                question=narrower,
-                                answer=answer_text,
-                                repeated=repeated_again,
-                                retry_narrowed=True,
-                            )
-                            if norm2:
-                                prior.add(norm2)
-                            if repeated_again:
-                                continue
-                        if answer_text.strip():
+                        if answer_text.strip() and not _deflected(answer_text):
                             sources[f"ask:{persona_id}:{topic}"] = answer_text
                             corpus_parts.append(answer_text)
                             answers.append((persona_id, f"{topic}\n{answer_text}"))
+                        pending.extend(_topic_followups(answer_text, asked))
+                        if repeated:
+                            break
         finally:
-            await client.aclose()
+            await release_world_client(client)
 
     corpus = "\n\n".join(part for part in corpus_parts if part.strip())[:_MAX_CORPUS]
     request_text = str(order.get("request_text") or "")
@@ -1117,7 +1417,7 @@ async def _world_call(
     url = str(world.get("mcp_url") or "")
     if not url.startswith("https://"):
         return None
-    client = AsyncMCPClient(url, build_world_token(world), timeout=25.0)
+    client = await open_world_client(url, world)
     try:
         tools = await _cached_tools(client, url, "factory")
         name = _find_tool(tools, hints)
@@ -1156,10 +1456,11 @@ async def perform_delivery(
     if not url.startswith("https://"):
         return decide(mold, case_payload, virtual_now).summary
 
-    client = AsyncMCPClient(url, deliver_world_token(world), timeout=25.0)
-    context = _CALL_CONTEXT.set({"run_id": str((order or {}).get("run_id") or "")})
+    run_id = str((order or {}).get("run_id") or "")
+    client = await open_world_client(url, world, role="delivery", run_id=run_id)
+    context = _CALL_CONTEXT.set({"run_id": run_id})
     try:
-        tools = await _cached_tools(client, url, "app")
+        tools = cached_run_tools(run_id) or await _cached_tools(client, url, "app")
         returns_window = (mold.get("extracted") or {}).get("handoff_returns_window_days")
         case_payload = await _hydrate_ticket(client, tools, case_payload, returns_window)
         decision = decide(mold, case_payload, virtual_now)
@@ -1171,7 +1472,7 @@ async def perform_delivery(
         return decision.summary, status
     finally:
         _CALL_CONTEXT.reset(context)
-        await client.aclose()
+        await release_world_client(client)
 
 
 def _money_field(value: Any) -> float | None:
@@ -1934,9 +2235,10 @@ async def settle_approval(db: Any, body: dict[str, Any], event_type: str) -> Non
                 world = parsed
         url = str(world.get("mcp_url") or "")
         if url.startswith("https://"):
-            client = AsyncMCPClient(url, deliver_world_token(world), timeout=25.0)
+            run_id = str(order.get("run_id") or "")
+            client = await open_world_client(url, world, role="delivery", run_id=run_id)
             try:
-                tools = await _cached_tools(client, url, "app")
+                tools = cached_run_tools(run_id) or await _cached_tools(client, url, "app")
                 settled_mold: dict[str, Any] = {}
                 if order.get("mold_json"):
                     try:
@@ -1958,5 +2260,5 @@ async def settle_approval(db: Any, body: dict[str, Any], event_type: str) -> Non
                 logger.exception("approval settlement failed for %s", lock_key)
                 return
             finally:
-                await client.aclose()
+                await release_world_client(client)
         db.set_approval_status(str(current["approval_id"]), "settled" if normalized == "approved" else "rejected")
