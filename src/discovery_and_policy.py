@@ -2419,21 +2419,27 @@ async def settle_approval(db: Any, body: dict[str, Any], event_type: str) -> Non
         return
     approval_id = merged.get("approval_id") or merged.get("id")
     ticket_id = merged.get("ticket_id") or merged.get("ticketId")
+    run_id = merged.get("run_id") or merged.get("runId")
     if not ticket_id:
-        found = re.search(r"TK-[A-Za-z0-9-]+", str(merged.get("subject") or ""))
+        found = re.search(r"(?:TK|LK)-[A-Za-z0-9-]+", str(merged.get("subject") or ""))
         ticket_id = found.group(0) if found else None
     row = db.get_approval(
         str(approval_id) if approval_id else None,
         str(ticket_id) if ticket_id else None,
+        str(run_id) if run_id else None,
     )
     if not row or str(row.get("status")) in {"settled", "rejected"}:
         if not row:
             logger.info("approval webhook matched no stored request")
         return
-    lock_key = str(row.get("approval_id") or approval_id or ticket_id)
+    lock_key = f"{row.get('run_id') or ''}:{row.get('approval_id') or approval_id or ticket_id}"
     lock = _settle_locks.setdefault(lock_key, asyncio.Lock())
     async with lock:
-        current = db.get_approval(str(row.get("approval_id")), row.get("ticket_id"))
+        current = db.get_approval(
+            str(row.get("approval_id")),
+            row.get("ticket_id"),
+            str(row.get("run_id") or "") or None,
+        )
         if not current or str(current.get("status")) in {"settled", "rejected"}:
             return
         try:
@@ -2442,6 +2448,16 @@ async def settle_approval(db: Any, body: dict[str, Any], event_type: str) -> Non
             action = {}
         if not isinstance(action, dict):
             action = {}
+        if action.get("source") == "larkspur":
+            from src.executor import settle_larkspur_approval
+
+            await settle_larkspur_approval(db, current, action, normalized == "approved")
+            db.set_approval_status(
+                str(current["approval_id"]),
+                "settled" if normalized == "approved" else "rejected",
+                str(current.get("run_id") or "") or None,
+            )
+            return
         ticket = str(current.get("ticket_id") or action.get("ticket_id") or "")
         amount = action.get("refund_amount")
         amount_value = float(amount) if isinstance(amount, (int, float)) and not isinstance(amount, bool) else None
@@ -2520,4 +2536,8 @@ async def settle_approval(db: Any, body: dict[str, Any], event_type: str) -> Non
                 return
             finally:
                 await release_world_client(client)
-        db.set_approval_status(str(current["approval_id"]), "settled" if normalized == "approved" else "rejected")
+        db.set_approval_status(
+            str(current["approval_id"]),
+            "settled" if normalized == "approved" else "rejected",
+            str(current.get("run_id") or "") or None,
+        )

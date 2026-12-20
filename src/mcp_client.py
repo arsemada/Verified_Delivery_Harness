@@ -152,12 +152,14 @@ class AsyncMCPClient:
 
     async def _http(self) -> httpx.AsyncClient:
         if self._client is None:
-            # connect stays short. read/write/pool use self.timeout so a long-poll
+            # connect stays short. read/write use self.timeout so a long-poll
             # can outlast endpoint_inbox_next (at most 25s) without ReadTimeout.
+            # pool is capped so a burst of deliveries fails fast instead of stalling.
+            pool_timeout = min(float(self.timeout), 10.0)
             self._client = httpx.AsyncClient(
-                timeout=httpx.Timeout(self.timeout, connect=15.0),
+                timeout=httpx.Timeout(self.timeout, connect=15.0, pool=pool_timeout),
                 follow_redirects=True,
-                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+                limits=httpx.Limits(max_connections=40, max_keepalive_connections=20),
             )
         return self._client
 

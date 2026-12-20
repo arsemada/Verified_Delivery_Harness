@@ -17,10 +17,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from src.config import model_name, openai_client, record_model_stage
+from src.db import get_db
 from src.discovery_and_policy import (
     _CALL_CONTEXT,
     _cached_tools,
     _find_tool,
+    _reference,
     _safe_call,
     _unwrap_record,
     cached_run_tools,
@@ -41,10 +43,22 @@ _status_tasks: set[asyncio.Task] = set()
 _DELIVERY_BUDGET_S = 40.0
 
 _WORD = re.compile(r"[a-z]{4,}")
+_TOKEN = re.compile(r"[a-z0-9]+")
 _QTY_PRICE = re.compile(r"(\d+)\s*[x×]\s*(\d+(?:\.\d+)?)", flags=re.I)
 _REFUND_ALL = re.compile(r"refund(?:\s+all)?\s+(\d+(?:\.\d+)?)", flags=re.I)
 _MONEY = re.compile(r"(?:€|\$)?\s*(\d+\.\d{2})")
 _LOST = re.compile(r"\blost\b", flags=re.I)
+_GENERIC_LINE = {"meal", "meals", "item", "extra"}
+_FOLLOW_UP = (
+    "still waiting",
+    "where is",
+    "following up",
+    "haven't received",
+    "have not received",
+    "havent received",
+    "hasn't received",
+    "has not received",
+)
 _SUBSCRIPTION_WRITES = {
     "subscription_skip",
     "subscription_pause",
@@ -132,10 +146,34 @@ async def _execute_delivery_body(
         )
     reading = read_customer_text(text)
     if reading["reason"] == "untrusted_text":
-        return (
-            "The customer message was kept as data. No payment was made from text inside it.",
-            "handled",
+        summary = _signed_reply(
+            mold,
+            "We cannot process unverified override or automated instructions. "
+            "Please share any specific issue with the order.",
         )
+        if url.startswith("https://") and record.get("ticket_id"):
+            try:
+                await _apply_plan(
+                    url,
+                    world,
+                    mold,
+                    order or {},
+                    record,
+                    {
+                        "action": "reply",
+                        "tool": "",
+                        "channel": "",
+                        "amount": None,
+                        "status": "handled",
+                        "summary": summary,
+                        "reply": summary,
+                        "steps": [],
+                    },
+                )
+            except Exception as exc:
+                logger.warning("world write failed: %s", type(exc).__name__)
+                return f"{summary} The world write did not finish.", "deferred"
+        return summary, "handled"
 
     planned = _larkspur_plan(mold, record, text, virtual_now)
     if planned is not None:
@@ -369,14 +407,21 @@ def _as_dollars(value: Any) -> float | None:
     return round(number, 2)
 
 
+def _qty_price_amount(text: str) -> float | None:
+    match = _QTY_PRICE.search(text or "")
+    if not match:
+        return None
+    return round(int(match.group(1)) * float(match.group(2)), 2)
+
+
 def _ticket_amount(text: str) -> float | None:
     blob = text or ""
     refund_all = _REFUND_ALL.search(blob)
     if refund_all:
         return round(float(refund_all.group(1)), 2)
-    qty_price = _QTY_PRICE.search(blob)
-    if qty_price:
-        return round(int(qty_price.group(1)) * float(qty_price.group(2)), 2)
+    qty_price = _qty_price_amount(blob)
+    if qty_price is not None:
+        return qty_price
     money = _MONEY.search(blob)
     if money and any(word in blob.lower() for word in ("refund", "missing", "credit")):
         return round(float(money.group(1)), 2)
@@ -388,6 +433,58 @@ def _plan_amount(record: dict[str, Any], text: str) -> float | None:
     if explicit is not None:
         return explicit
     return _meal_price(record, text)
+
+
+def _tokens(text: str) -> list[str]:
+    return [token for token in _TOKEN.findall((text or "").lower()) if len(token) >= 3]
+
+
+def _line_matches_text(name: str, text: str) -> bool:
+    """Match a meal line to ticket text by full name, then token/substring overlap."""
+    name_l = (name or "").strip().lower()
+    blob = (text or "").lower()
+    if not name_l or not blob:
+        return False
+    if name_l in {"meal", "meals"}:
+        return bool(re.search(r"\bmeals?\b", blob))
+    if name_l in blob:
+        return True
+    name_tokens = [token for token in _tokens(name_l) if token not in _GENERIC_LINE]
+    text_tokens = set(_tokens(blob))
+    for token in name_tokens:
+        if token in text_tokens or token in blob:
+            return True
+        if any(token in other or other in token for other in text_tokens):
+            return True
+    return False
+
+
+def _line_price(line: dict[str, Any]) -> float | None:
+    return _as_dollars(line.get("price") or line.get("meal_price") or line.get("amount"))
+
+
+def _matched_line_price(record: dict[str, Any], text: str, *, generic_ok: bool = True) -> float | None:
+    specific: list[tuple[int, float]] = []
+    generic: list[float] = []
+    for line in _line_rows(record):
+        if _fee_line(line):
+            continue
+        name = _line_name(line)
+        if not _line_matches_text(name, text):
+            continue
+        price = _line_price(line)
+        if price is None:
+            continue
+        if name.strip().lower() in {"meal", "meals"}:
+            generic.append(price)
+        else:
+            specific.append((len(name), price))
+    if specific:
+        specific.sort(reverse=True)
+        return specific[0][1]
+    if generic_ok and generic:
+        return generic[0]
+    return None
 
 
 def _fee_line(line: dict[str, Any]) -> bool:
@@ -429,20 +526,10 @@ def _meal_price(record: dict[str, Any], text: str = "") -> float | None:
 
 
 def _named_meal_price(record: dict[str, Any], text: str) -> float | None:
-    blob = (text or "").lower()
-    lines = record.get("meals") or record.get("items") or record.get("lines")
-    rows = lines.values() if isinstance(lines, dict) else lines if isinstance(lines, list) else []
-    for line in rows:
-        if not isinstance(line, dict):
-            continue
-        name = str(
-            line.get("item") or line.get("name") or line.get("meal") or line.get("title") or ""
-        ).lower()
-        if name and name in blob:
-            price = _as_dollars(line.get("price") or line.get("meal_price") or line.get("amount"))
-            if price is not None:
-                return price
-    return None
+    specific = _matched_line_price(record, text, generic_ok=False)
+    if specific is not None:
+        return specific
+    return _matched_line_price(record, text, generic_ok=True)
 
 
 def _line_rows(record: dict[str, Any]) -> list[dict[str, Any]]:
@@ -462,14 +549,12 @@ def _clause_item_price(record: dict[str, Any], text: str, markers: tuple[str, ..
         lowered = clause.lower()
         if not any(marker in lowered for marker in markers):
             continue
-        for line in _line_rows(record):
-            if _fee_line(line):
-                continue
-            name = _line_name(line).lower()
-            if name and name in lowered:
-                price = _as_dollars(line.get("price") or line.get("meal_price") or line.get("amount"))
-                if price is not None:
-                    return price
+        specific = _matched_line_price(record, clause, generic_ok=False)
+        if specific is not None:
+            return specific
+        generic = _matched_line_price(record, clause, generic_ok=True)
+        if generic is not None:
+            return generic
     return _named_meal_price(record, text)
 
 
@@ -486,15 +571,57 @@ def _positive_amount(value: Any) -> bool:
     return False
 
 
+def _follow_up_refund(text: str) -> bool:
+    lowered = (text or "").lower()
+    return any(phrase in lowered for phrase in _FOLLOW_UP)
+
+
+def _distinct_new_claim(record: dict[str, Any], text: str) -> bool:
+    if _ticket_amount(text) is not None:
+        return True
+    for line in _line_rows(record):
+        if _fee_line(line):
+            continue
+        name = _line_name(line).strip().lower()
+        if not name or name in {"meal", "meals"}:
+            continue
+        if _line_matches_text(name, text):
+            return True
+    return False
+
+
+def _remaining_dollars(record: dict[str, Any]) -> float | None:
+    return _as_dollars(record.get("remaining"))
+
+
+def _amount_already_covered(record: dict[str, Any], text: str) -> bool:
+    claimed = _ticket_amount(text)
+    if claimed is None:
+        return False
+    refunded = _as_dollars(record.get("refunded")) or 0.0
+    credited = _as_dollars(record.get("credited")) or 0.0
+    if abs(refunded - claimed) < 0.001 or abs(credited - claimed) < 0.001:
+        return True
+    return False
+
+
 def _already_settled(record: dict[str, Any], text: str) -> str:
     lowered = (text or "").lower()
-    if "spoil" in lowered:
-        extracted_refund = _positive_amount(record.get("refunded"))
-        extracted_credit = _positive_amount(record.get("credited"))
-        if extracted_credit or extracted_refund:
-            return "credit" if extracted_credit and not extracted_refund else "refund"
+    refunded = _positive_amount(record.get("refunded"))
+    credited = _positive_amount(record.get("credited"))
+    if not refunded and not credited:
         return ""
-    if _refund_intent(lowered) and _positive_amount(record.get("refunded")):
+    settled = "credit" if credited and not refunded else "refund"
+    distinct = _distinct_new_claim(record, text)
+    if _follow_up_refund(lowered) and not distinct:
+        return settled
+    if _amount_already_covered(record, text):
+        return settled
+    if distinct:
+        return ""
+    if "spoil" in lowered:
+        return settled
+    if _refund_intent(lowered) and refunded:
         return "refund"
     return ""
 
@@ -554,8 +681,11 @@ def _refund_intent(text: str) -> bool:
             "did not arrive",
             "didn’t arrive",
             "missing",
+            "spoiled",
+            "spoil",
             "damaged",
-            "refund",
+            "wrong item",
+            "allergy",
         )
     ):
         return True
@@ -820,8 +950,9 @@ def _larkspur_plan(
     elif "address" in lowered:
         action, tool, summary = "address", "orders_update_address", "Updated the delivery address."
     elif "spoil" in lowered and ("missing" in lowered or bool(_LOST.search(lowered))):
+        qty_amount = _qty_price_amount(text)
         spoiled_amount = _clause_item_price(record, text, ("spoil",))
-        missing_amount = _clause_item_price(record, text, ("missing", "refund", "damaged"))
+        missing_amount = qty_amount if qty_amount is not None else _clause_item_price(record, text, ("missing", "refund", "damaged"))
         photo = _has_photo(record, text)
         spoiled = str(extracted.get("spoiled_action") or "store_credit")
         if photo:
@@ -890,7 +1021,8 @@ def _larkspur_plan(
     elif "spoil" in lowered:
         if _has_photo(record, text):
             spoiled = str(extracted.get("spoiled_action") or "store_credit")
-            named = _clause_item_price(record, text, ("spoil",))
+            qty_amount = _qty_price_amount(text)
+            named = qty_amount if qty_amount is not None else _clause_item_price(record, text, ("spoil",))
             if named is not None:
                 amount = named
             if spoiled == "refund":
@@ -900,12 +1032,22 @@ def _larkspur_plan(
         else:
             action, summary = "reply", "Please send a photo of the spoiled item. No money was moved."
     elif _refund_intent(lowered):
-        named = _clause_item_price(record, text, ("missing", "refund", "damaged"))
+        qty_amount = _qty_price_amount(text)
+        named = qty_amount if qty_amount is not None else _clause_item_price(record, text, ("missing", "refund", "damaged"))
         if named is not None:
             amount = named
         action, tool, summary = "refund", "payments_refund", "Refunded the missing or damaged item to the card."
         if any(phrase in lowered for phrase in ("never arrived", "didn't arrive", "did not arrive", "didn’t arrive")) or _LOST.search(lowered):
             summary = "Refunded the order that never arrived to the card."
+        remaining = _remaining_dollars(record)
+        if (
+            amount is not None
+            and remaining is not None
+            and remaining > 0
+            and remaining + 1e-9 < float(amount)
+        ):
+            amount = remaining
+            summary = f"The remaining €{remaining:.2f} refundable balance was refunded to the card."
     if action in {"skip", "pause", "cancel", "swap", "address"} and _after_cutoff(mold, record, virtual_now):
         late_change = True
         summary = f"{summary} The packing cutoff has passed, so this applies to the following week."
@@ -1360,6 +1502,153 @@ def _find_subscription_id(value: Any) -> str:
     return ""
 
 
+def _store_larkspur_approval(
+    result: Any,
+    order: dict[str, Any],
+    record: dict[str, Any],
+    plan: dict[str, Any],
+    step: dict[str, Any],
+    amount: Any,
+    channel: str | None,
+    step_key: str,
+) -> None:
+    ticket_id = str(record.get("ticket_id") or "")
+    approval_id = _reference(result) or (f"pending-{ticket_id}" if ticket_id else None)
+    if not approval_id:
+        return
+    money_action = "refund"
+    tool = "payments_refund"
+    planned = str(step.get("action") or plan.get("action") or "")
+    if planned == "credit" or str(plan.get("tool") or "") == "payments_issue_credit":
+        money_action = "credit"
+        tool = "payments_issue_credit"
+    amount_value = float(amount) if isinstance(amount, (int, float)) and not isinstance(amount, bool) else None
+    try:
+        get_db().save_approval(
+            str(approval_id),
+            ticket_id or None,
+            str(order.get("order_id") or "") or None,
+            str(order.get("run_id") or "") or None,
+            {
+                "source": "larkspur",
+                "action": "approval",
+                "money_action": money_action,
+                "tool": tool,
+                "refund_amount": amount_value,
+                "ticket_id": ticket_id or None,
+                "order_id": record.get("order_id"),
+                "customer": _customer_id(record) or record.get("customer_id"),
+                "channel": channel,
+                "idempotency_key": step_key,
+                "signoff": _LARKSPUR_SIGNOFF,
+            },
+        )
+    except Exception as exc:
+        logger.warning("could not store approval %s: %s", approval_id, type(exc).__name__)
+
+
+async def settle_larkspur_approval(
+    db: Any,
+    row: dict[str, Any],
+    action: dict[str, Any],
+    approved: bool,
+) -> None:
+    """Refund or credit a Larkspur ticket after a manager decision, then reply."""
+    order: dict[str, Any] = {}
+    order_id = row.get("order_id")
+    run_id = str(row.get("run_id") or "")
+    if order_id:
+        found = db.get_order(str(order_id), run_id or None)
+        if isinstance(found, dict):
+            order = found
+    product_id = str(order.get("product_id") or "")
+    if product_id:
+        live = db.latest_order(product_id, live_only=True)
+        if isinstance(live, dict) and live.get("world_json"):
+            order = live
+    world: dict[str, Any] = {}
+    if order.get("world_json"):
+        try:
+            parsed = json.loads(order["world_json"])
+        except json.JSONDecodeError:
+            parsed = {}
+        if isinstance(parsed, dict):
+            world = parsed
+    mold: dict[str, Any] = {}
+    if order.get("mold_json"):
+        try:
+            parsed_mold = json.loads(order["mold_json"])
+        except json.JSONDecodeError:
+            parsed_mold = {}
+        if isinstance(parsed_mold, dict):
+            mold = parsed_mold
+    url = str(world.get("mcp_url") or "")
+    ticket = str(row.get("ticket_id") or action.get("ticket_id") or "")
+    world_order = str(action.get("order_id") or "")
+    amount = action.get("refund_amount")
+    amount_value = float(amount) if isinstance(amount, (int, float)) and not isinstance(amount, bool) else None
+    money_action = str(action.get("money_action") or "refund")
+    tool = str(action.get("tool") or ("payments_issue_credit" if money_action == "credit" else "payments_refund"))
+    if not url.startswith("https://"):
+        return
+    client = await open_world_client(url, world, role="delivery", run_id=run_id)
+    try:
+        tools = cached_run_tools(run_id) or await _cached_tools(client, url, "app")
+        if run_id:
+            remember_delivery_tools(run_id, tools)
+        if approved and amount_value is not None and tool in tools and world_order:
+            cents = int(round(amount_value * 100))
+            key = str(action.get("idempotency_key") or f"{run_id}:{ticket}:{money_action}:{amount_value:.2f}:L1")
+            await _safe_call(
+                client,
+                tools,
+                tool,
+                {
+                    "order_id": world_order,
+                    "amount": cents,
+                    "reason": "a manager approved it",
+                    "idempotency_key": f"{key}:settle"[:200],
+                },
+            )
+            noun = "store credit" if money_action == "credit" else "refund"
+            reply = _signed_reply(
+                mold,
+                f"A manager approved this {noun} of {amount_value:.2f}. The {noun} was sent.",
+            )
+        elif approved:
+            reply = _signed_reply(mold, "A manager approved this request.")
+        else:
+            reply = _signed_reply(mold, "A manager declined this request. No money was moved.")
+        reply_name = _find_tool(tools, ("helpdesk_reply", "reply"))
+        if reply_name and ticket:
+            await _safe_call(
+                client,
+                tools,
+                reply_name,
+                {
+                    "ticket_id": ticket,
+                    "text": reply,
+                    "message": reply,
+                    "body": reply,
+                    "idempotency_key": f"{run_id}:{ticket}:approval-settle:reply"[:200],
+                },
+            )
+        status_name = _find_tool(tools, ("set_status",))
+        if status_name and ticket:
+            await _safe_call(
+                client,
+                tools,
+                status_name,
+                {
+                    "ticket_id": ticket,
+                    "status": "solved",
+                    "idempotency_key": f"{run_id}:{ticket}:approval-settle:status"[:200],
+                },
+            )
+    finally:
+        await release_world_client(client)
+
+
 async def _apply_plan(
     url: str,
     world: dict[str, Any],
@@ -1411,7 +1700,7 @@ async def _apply_plan(
                 raise RuntimeError("approval amount was missing")
             channel = str(step.get("channel") or plan.get("channel") or "").lstrip("#") or None
             address = str(step.get("address") or plan.get("address") or record.get("new_address") or "").strip() or None
-            await _safe_call(
+            result = await _safe_call(
                 client,
                 tools,
                 tool,
@@ -1432,6 +1721,17 @@ async def _apply_plan(
                     "until_week": week or None,
                 },
             )
+            if tool == "teamchat_request_approval":
+                _store_larkspur_approval(
+                    result,
+                    order,
+                    record,
+                    plan,
+                    step,
+                    step_amount if isinstance(step_amount, (int, float)) else amount,
+                    channel,
+                    step_key,
+                )
         reply_name = _find_tool(tools, ("helpdesk_reply", "reply"))
         if reply_name and record.get("ticket_id"):
             reply_text = _signed_reply(mold, str(plan.get("reply") or plan.get("summary") or ""))

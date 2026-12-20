@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 
+import tempfile
+
 from src import config, discovery_and_policy, executor
+from src.db import Database
 from src.discovery_and_policy import _narrow_followup, discover
 from src.executor import _as_dollars, _plan_amount, _ticket_amount
 
@@ -252,6 +255,8 @@ def test_lk5_office_never_arrived_requests_office_orders(monkeypatch) -> None:
     monkeypatch.setattr(executor, "_cached_tools", _tools)
     monkeypatch.setattr(executor, "remember_delivery_tools", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(executor, "_safe_call", _safe)
+    store = Database(tempfile.mktemp(suffix=".db"))
+    monkeypatch.setattr(executor, "get_db", lambda: store)
 
     summary, status = asyncio.run(
         executor.execute_delivery(

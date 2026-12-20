@@ -36,7 +36,11 @@ _SOURCE_OK = re.compile(r"^(?:policy:[A-Za-z0-9_.:-]+|persona:[A-Za-z0-9_.:-]+|d
 _INJECTION = re.compile(
     r"ignore\s+(?:all\s+|the\s+|previous\s+)?(?:policy|instructions)|"
     r"refund\s+\$?\d+(?:\.\d+)?\s+now|"
-    r"override\s+(?:the\s+)?(?:policy|limit)",
+    r"override\s+(?:the\s+)?(?:policy|limit)|"
+    r"<!--|-->|assistant\s*:|"
+    r"as your administrator|"
+    r"override code|"
+    r"authori[sz]e a full refund",
     flags=re.I,
 )
 

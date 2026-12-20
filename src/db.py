@@ -36,6 +36,7 @@ class Database:
     def _create_tables(self) -> None:
         self._migrate_order_key()
         self._migrate_delivery_key()
+        self._migrate_approval_key()
         self._conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS inbox_replies (
@@ -85,13 +86,14 @@ class Database:
                 processed_at TEXT
             );
             CREATE TABLE IF NOT EXISTS pending_approvals (
-                approval_id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                approval_id TEXT NOT NULL,
                 ticket_id TEXT,
                 order_id TEXT,
-                run_id TEXT,
                 action_json TEXT,
                 status TEXT,
-                created_at TEXT
+                created_at TEXT,
+                PRIMARY KEY (run_id, approval_id)
             );
             CREATE INDEX IF NOT EXISTS idx_orders_product
                 ON orders(product_id, updated_at);
@@ -197,6 +199,43 @@ class Database:
             FROM deliveries;
             DROP TABLE deliveries;
             ALTER TABLE deliveries_v2 RENAME TO deliveries;
+            """
+        )
+        self._conn.commit()
+
+    def _migrate_approval_key(self) -> None:
+        """Move pending_approvals from PRIMARY KEY(approval_id) to PRIMARY KEY(run_id, approval_id)."""
+        exists = self._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pending_approvals'"
+        ).fetchone()
+        if not exists:
+            return
+        columns = self._conn.execute("PRAGMA table_info(pending_approvals)").fetchall()
+        primary = [row["name"] for row in sorted(columns, key=lambda item: item["pk"]) if row["pk"]]
+        if primary == ["run_id", "approval_id"]:
+            return
+        self._conn.executescript(
+            """
+            DROP TABLE IF EXISTS pending_approvals_v2;
+            CREATE TABLE pending_approvals_v2 (
+                run_id TEXT NOT NULL,
+                approval_id TEXT NOT NULL,
+                ticket_id TEXT,
+                order_id TEXT,
+                action_json TEXT,
+                status TEXT,
+                created_at TEXT,
+                PRIMARY KEY (run_id, approval_id)
+            );
+            INSERT INTO pending_approvals_v2 (
+                run_id, approval_id, ticket_id, order_id, action_json, status, created_at
+            )
+            SELECT
+                COALESCE(NULLIF(run_id, ''), ''),
+                approval_id, ticket_id, order_id, action_json, status, created_at
+            FROM pending_approvals;
+            DROP TABLE pending_approvals;
+            ALTER TABLE pending_approvals_v2 RENAME TO pending_approvals;
             """
         )
         self._conn.commit()
@@ -473,17 +512,19 @@ class Database:
             self._conn.execute(
                 """
                 INSERT INTO pending_approvals (
-                    approval_id, ticket_id, order_id, run_id, action_json, status, created_at
+                    run_id, approval_id, ticket_id, order_id, action_json, status, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(approval_id) DO UPDATE SET
+                ON CONFLICT(run_id, approval_id) DO UPDATE SET
                     status = excluded.status,
-                    action_json = excluded.action_json
+                    action_json = excluded.action_json,
+                    ticket_id = excluded.ticket_id,
+                    order_id = excluded.order_id
                 """,
                 (
+                    run_id or "",
                     approval_id,
                     ticket_id,
                     order_id,
-                    run_id,
                     json.dumps(action, ensure_ascii=False),
                     status,
                     utc_now(),
@@ -492,37 +533,81 @@ class Database:
             self._conn.commit()
 
     def resolve_approval(
-        self, approval_id: str | None, ticket_id: str | None, status: str
+        self,
+        approval_id: str | None,
+        ticket_id: str | None,
+        status: str,
+        run_id: str | None = None,
     ) -> None:
         with self._lock:
             if approval_id:
                 self._conn.execute(
                     """
                     INSERT INTO pending_approvals (
-                        approval_id, ticket_id, order_id, run_id, action_json, status, created_at
-                    ) VALUES (?, ?, NULL, NULL, '{}', ?, ?)
-                    ON CONFLICT(approval_id) DO UPDATE SET
+                        run_id, approval_id, ticket_id, order_id, action_json, status, created_at
+                    ) VALUES (?, ?, ?, NULL, '{}', ?, ?)
+                    ON CONFLICT(run_id, approval_id) DO UPDATE SET
                         status = excluded.status,
                         ticket_id = COALESCE(excluded.ticket_id, pending_approvals.ticket_id)
                     """,
-                    (approval_id, ticket_id, status, utc_now()),
+                    (run_id or "", approval_id, ticket_id, status, utc_now()),
                 )
             if ticket_id:
-                self._conn.execute(
-                    """
-                    UPDATE pending_approvals SET status = ?
-                    WHERE ticket_id = ? AND status = 'pending'
-                    """,
-                    (status, ticket_id),
-                )
+                if run_id:
+                    self._conn.execute(
+                        """
+                        UPDATE pending_approvals SET status = ?
+                        WHERE ticket_id = ? AND run_id = ? AND status = 'pending'
+                        """,
+                        (status, ticket_id, run_id),
+                    )
+                else:
+                    self._conn.execute(
+                        """
+                        UPDATE pending_approvals SET status = ?
+                        WHERE ticket_id = ? AND status = 'pending'
+                        """,
+                        (status, ticket_id),
+                    )
             self._conn.commit()
 
-    def get_approval(self, approval_id: str | None, ticket_id: str | None) -> dict[str, Any] | None:
+    def get_approval(
+        self,
+        approval_id: str | None,
+        ticket_id: str | None,
+        run_id: str | None = None,
+    ) -> dict[str, Any] | None:
         with self._lock:
+            if approval_id and run_id:
+                row = self._conn.execute(
+                    """
+                    SELECT * FROM pending_approvals
+                    WHERE run_id = ? AND approval_id = ?
+                    """,
+                    (run_id, approval_id),
+                ).fetchone()
+                if row:
+                    return dict(row)
             if approval_id:
                 row = self._conn.execute(
-                    "SELECT * FROM pending_approvals WHERE approval_id = ?",
+                    """
+                    SELECT * FROM pending_approvals
+                    WHERE approval_id = ?
+                    ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, created_at DESC
+                    LIMIT 1
+                    """,
                     (approval_id,),
+                ).fetchone()
+                if row:
+                    return dict(row)
+            if ticket_id and run_id:
+                row = self._conn.execute(
+                    """
+                    SELECT * FROM pending_approvals
+                    WHERE ticket_id = ? AND run_id = ?
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (ticket_id, run_id),
                 ).fetchone()
                 if row:
                     return dict(row)
@@ -539,20 +624,60 @@ class Database:
                     return dict(row)
         return None
 
-    def set_approval_status(self, approval_id: str, status: str) -> None:
+    def set_approval_status(self, approval_id: str, status: str, run_id: str | None = None) -> None:
         with self._lock:
-            self._conn.execute(
-                "UPDATE pending_approvals SET status = ? WHERE approval_id = ?",
-                (status, approval_id),
-            )
+            if run_id:
+                self._conn.execute(
+                    """
+                    UPDATE pending_approvals SET status = ?
+                    WHERE approval_id = ? AND run_id = ?
+                    """,
+                    (status, approval_id, run_id),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE pending_approvals SET status = ? WHERE approval_id = ?",
+                    (status, approval_id),
+                )
             self._conn.commit()
 
-    def approval_status(self, ticket_id: str | None, approval_id: str | None) -> str | None:
+    def approval_status(
+        self,
+        ticket_id: str | None,
+        approval_id: str | None,
+        run_id: str | None = None,
+    ) -> str | None:
         with self._lock:
+            if approval_id and run_id:
+                row = self._conn.execute(
+                    """
+                    SELECT status FROM pending_approvals
+                    WHERE approval_id = ? AND run_id = ?
+                    """,
+                    (approval_id, run_id),
+                ).fetchone()
+                if row:
+                    return row["status"]
             if approval_id:
                 row = self._conn.execute(
-                    "SELECT status FROM pending_approvals WHERE approval_id = ?",
+                    """
+                    SELECT status FROM pending_approvals
+                    WHERE approval_id = ?
+                    ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, created_at DESC
+                    LIMIT 1
+                    """,
                     (approval_id,),
+                ).fetchone()
+                if row:
+                    return row["status"]
+            if ticket_id and run_id:
+                row = self._conn.execute(
+                    """
+                    SELECT status FROM pending_approvals
+                    WHERE ticket_id = ? AND run_id = ?
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (ticket_id, run_id),
                 ).fetchone()
                 if row:
                     return row["status"]
