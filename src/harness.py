@@ -90,7 +90,14 @@ async def describe(_args: dict | None = None) -> dict[str, Any]:
         "name": "verified-delivery-harness",
         "version": "1.0.0",
         "harnesses": ["hybrid-deterministic-builder"],
-        "models": ["gpt-4o-mini"],
+        "models": ["openai/gpt-4o-mini"],
+        "routing": {
+            "larkspur_pantry": "deterministic",
+            "larkspur_planner": "_larkspur_plan",
+            "larkspur_model_cost_usd": 0.0,
+            "larkspur_tokens_per_run": 0,
+            "fallback_classify_model": "openai/gpt-4o-mini",
+        },
     }
 
 
