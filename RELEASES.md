@@ -1,5 +1,18 @@
 # Releases
 
+## End-to-End Trace Card (Run #8: `01a2911a-3bdc-7388-b20a-f6a11291d2d2`)
+
+Verified against `ledger/ledger.jsonl` 1-based row numbers, `harness.db` `orders`, `deliveries/01a2911a-3bdc-7388-b20a-f6a11291d2d2.jsonl`, and the published product repo. Ledger publish rows do not store GitHub identity; identity `verified-delivery-bot` is the account that authored those product-repo commits.
+
+| Version | UTC timestamp | issue | commit_sha | repo | identity | routing | ledger row | deliveries served |
+|---|---|---|---|---|---|---|---|---|
+| 1.0.0 | `2026-12-20T01:45:33Z` | `#1` | `84887c1b753975dce1a26b3a7a7947c30432272f` | `https://github.com/verified-delivery-bot/larkspur-pantry-01a2911a` | `verified-delivery-bot` | `deterministic` | publish row 386 (`ts` `2026-12-20T01:45:33.882340+00:00`); release stage row 387 | 141 |
+| 1.1.0 | `2026-12-20T02:02:25Z` | `#2` | `0428cf557d55efd525e5af96d1b083b2f6687d15` | `https://github.com/verified-delivery-bot/larkspur-pantry-01a2911a` | `verified-delivery-bot` | `deterministic` | publish row 391 (`ts` `2026-12-20T02:02:25.934925+00:00`); release stage row 392 | 170 |
+
+The `RELEASES.md` Run #8 entries and `ledger/ledger.jsonl` rows match for both releases: same run, issue numbers, SHAs, repo URL, and truncated UTC publish timestamps. `harness.db` stores the same SHAs and repo URL. After change-over, `larkspur-order-1` is `superseded` and `larkspur-change-1` is `live`.
+
+Ledger mismatch spotted while reconciling: the ledger records the feature SHAs above. The product repo also has follow-up commits that write those SHAs into the product `RELEASES.md` (`d47ed68884843b84be1e30161680b5999e196bc5` after `1.0.0`, `cfad339b686d95e0495eb116e615e74837bdf1ca` after `1.1.0`). Those follow-up SHAs are not ledger `commit_sha` values.
+
 Root index of product releases recorded in `ledger/ledger.jsonl` and `harness.db`. UTC timestamps are the ledger publish `ts` values. `order_id` comes from `harness.db` `orders` when that row is still present. Routing is the matching ledger `release` stage `model` when that stage row exists.
 
 There is **no Friday 18 Dec 2026 product release** in this repo. Recorded ledger dates are 16 Dec, 19 Dec, and 20 Dec 2026 UTC. Individual gitignored workspace `RELEASES.md` files do not contain UTC timestamps.

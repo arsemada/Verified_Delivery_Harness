@@ -59,6 +59,24 @@ Exact rule coverage:
 
 The gate does **not** cover Larkspur business-rule completeness. It does not check missing-item refunds, spoiled-item photo rules, office approval, packing cutoffs, or hidden-requirement coverage.
 
+### Gate Isolation & Coverage
+
+**Where checks live.** Checks run in-process in `src/examiner.py` `run_gate()`. `src/harness.py` `_require_gate()` enforces that gate before `mark_build_complete` or `report_change_live`. Each result is appended to `ledger/gate_results.jsonl`. That file has 15 rows: 14 passed and 1 failed. The failed row is run `01a28c2c-16bd-7323-bd0d-7b5be75bff40` at `2026-12-19T02:46:31.428277+00:00`, check `conversation_log`, detail `conversations/01a28c2c-16bd-7323-bd0d-7b5be75bff40.jsonl`.
+
+**Builder access / isolation.** Checks run in-process in the same repository as the builder and executor. A builder with repo access can read or modify the gate code. There is no separate read-only examiner repo and no sandboxed runner yet.
+
+**What IS covered.**
+
+- Mold schema (`schema_version`, `schema_keys`)
+- Rule `source` and required rule fields
+- Marked defaults
+- Conversation log existence
+- Duplicate refund
+- Exceeds paid
+- Untrusted text
+
+**What is NOT covered (explicit blind spots).** The gate does not prove full Larkspur business-rule completeness. It does not check all cutoff, cancel, swap, or allergen policies, and it does not check post-approval settlement end-to-end. It also does not check missing-item refunds, spoiled-item photo rules, office approval, or hidden-requirement coverage.
+
 ## Deployment and traffic
 
 Deployment is a local relay worker, not a hosted web service.
